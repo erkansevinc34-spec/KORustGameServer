@@ -1,0 +1,11 @@
+FROM postgres:16-alpine
+
+RUN apk add --no-cache python3
+
+WORKDIR /app
+COPY --chmod=0755 deploy/enko/scripts/bootstrap_migrations.py /app/bootstrap_migrations.py
+COPY --chown=postgres:postgres migrations/ /migrations/
+
+USER postgres
+ENV MIGRATIONS_DIR=/migrations
+ENTRYPOINT ["python3", "/app/bootstrap_migrations.py"]

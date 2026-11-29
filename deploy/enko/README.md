@@ -10,11 +10,12 @@ This deployment targets the existing Dokploy project `TdTUL_nQ--nmOh0oxKYas` and
 - The application container is non-root, read-only, has all Linux capabilities dropped, and has CPU/RAM limits.
 - `POSTGRES_PASSWORD` is required at runtime and must be URL-safe because the current server accepts a single `DATABASE_URL` value.
 - The three large SQL migrations remain deployment artifacts outside Git commits; do not replace them with Git LFS pointer text.
+- A one-shot migrator streams oversized seed files through `psql`, records their original SQLx SHA-384 checksums, and gates server startup. `ENKO_FRESH_DATABASE=1` is deliberately required before it can reset a partially imported fresh seed.
 
 ## Validation
 
 ```bash
-python3 -m unittest deploy.enko.tests.test_deployment_contract
+python3 -m unittest discover -s deploy/enko/tests -p 'test_*.py'
 POSTGRES_PASSWORD=test-only-url-safe-secret \
   docker compose -f compose.enko.yml config --quiet
 ```

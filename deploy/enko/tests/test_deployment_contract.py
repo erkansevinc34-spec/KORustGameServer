@@ -30,6 +30,12 @@ class EnkoDeploymentContractTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^volumes:\s*\n\s{2}enko-postgres-data:")
         self.assertIn("pg_isready", text)
 
+    def test_streaming_migrator_gates_game_server(self):
+        text = COMPOSE.read_text()
+        self.assertIn("  migrate:", text)
+        self.assertIn("condition: service_completed_successfully", text)
+        self.assertIn("Dockerfile.enko-migrator", text)
+
     def test_compose_does_not_publish_game_ports_by_default(self):
         text = COMPOSE.read_text()
         self.assertNotRegex(text, r"(?m)^\s+ports:\s*$")

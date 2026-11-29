@@ -22,14 +22,42 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.enko-migrator
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ko_server
+      PGUSER: koserver
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      MIGRATIONS_DIR: /migrations
+      ENKO_FRESH_DATABASE: "1"
+    networks:
+      - enko-backend
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    mem_limit: 1536m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
   ko-server:
     build:
       context: .
       dockerfile: Dockerfile.enko
     restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql://koserver:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/ko_server
       RUST_LOG: ${RUST_LOG:-info}
@@ -47,7 +75,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=256m,mode=1777
-    mem_limit: 6g
+    mem_limit: 4g
     cpus: "2.0"
     security_opt:
       - no-new-privileges:true
