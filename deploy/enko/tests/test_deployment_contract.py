@@ -1,0 +1,61 @@
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+DOCKERFILE = ROOT / "Dockerfile.enko"
+COMPOSE = ROOT / "compose.enko.yml"
+DOCKERIGNORE = ROOT / "Dockerfile.enko.dockerignore"
+
+
+class EnkoDeploymentContractTests(unittest.TestCase):
+    def test_dockerfile_copies_root_migrations_and_runs_non_root(self):
+        text = DOCKERFILE.read_text()
+        self.assertIn("COPY --chown=koserver:koserver migrations/ ./migrations/", text)
+        self.assertNotIn("crates/ko-db/migrations", text)
+        self.assertIn("USER koserver", text)
+        self.assertIn("HEALTHCHECK", text)
+        self.assertIn('CMD ["./ko-server"]', text)
+
+    def test_dockerfile_limits_rust_parallelism(self):
+        text = DOCKERFILE.read_text()
+        self.assertRegex(text, r"CARGO_BUILD_JOBS=(1|2)\b")
+        self.assertIn("cargo build --locked --release -p ko-server", text)
+
+    def test_compose_contains_postgres_and_persistent_volume(self):
+        text = COMPOSE.read_text()
+        self.assertRegex(text, r"(?m)^\s{2}postgres:\s*$")
+        self.assertIn("postgres:16-alpine", text)
+        self.assertIn("enko-postgres-data:/var/lib/postgresql/data", text)
+        self.assertRegex(text, r"(?m)^volumes:\s*\n\s{2}enko-postgres-data:")
+        self.assertIn("pg_isready", text)
+
+    def test_compose_does_not_publish_game_ports_by_default(self):
+        text = COMPOSE.read_text()
+        self.assertNotRegex(text, r"(?m)^\s+ports:\s*$")
+        self.assertNotIn("network_mode: host", text)
+        self.assertIn("expose:", text)
+        self.assertIn('"15001"', text)
+        self.assertIn('"15100-15109"', text)
+
+    def test_compose_uses_isolated_internal_network_and_resource_limits(self):
+        text = COMPOSE.read_text()
+        self.assertRegex(text, r"(?ms)^networks:\s*\n\s{2}enko-backend:\s*\n\s+internal:\s*true")
+        self.assertNotIn("coolify", text.lower())
+        self.assertIn("cpus:", text)
+        self.assertIn("mem_limit:", text)
+
+    def test_compose_requires_password_without_embedding_it(self):
+        text = COMPOSE.read_text()
+        self.assertIn("${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}", text)
+        self.assertNotRegex(text, r"(?i)(password|postgres_password):\s*(admin|postgres|password|1234)\b")
+        self.assertNotIn("***", text)
+
+    def test_build_context_excludes_runtime_secrets_and_git(self):
+        text = DOCKERIGNORE.read_text()
+        for pattern in (".git", ".env", "*.pem", "*.key", "target"):
+            self.assertIn(pattern, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
