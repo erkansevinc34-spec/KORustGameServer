@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ko_server
+      POSTGRES_USER: koserver
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - enko-postgres-data:/var/lib/postgresql/data
+    networks: [enko-backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U koserver -d ko_server"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    shm_size: 256m
+    mem_limit: 3g
+    cpus: "1.5"
+    security_opt: [no-new-privileges:true]
+  migrate:
+    image: enko-migrator:31c4318
+    pull_policy: never
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ko_server
+      PGUSER: koserver
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      MIGRATIONS_DIR: /migrations
+      ENKO_FRESH_DATABASE: "1"
+    networks: [enko-backend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    mem_limit: 1536m
+    cpus: "1.0"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+  ko-server:
+    image: enko-korust:5ee5b737
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://koserver:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/ko_server
+      RUST_LOG: ${RUST_LOG:-info}
+      BIND_IP: "0.0.0.0"
+      BIND_ADDR: "0.0.0.0:15001"
+      BASE_PORT: "15100"
+      GAME_SERVER_IP: ${GAME_SERVER_IP:-127.0.0.1}
+      GAME_SERVER_PORT: "15001"
+      MAP_DIR: ./Map
+    expose: ["15001", "15100-15109"]
+    networks: [enko-backend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    mem_limit: 4g
+    cpus: "2.0"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+networks:
+  enko-backend:
+    internal: true
+volumes:
+  enko-postgres-data:
+    name: enko-postgres-data
