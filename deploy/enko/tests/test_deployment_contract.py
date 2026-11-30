@@ -9,6 +9,8 @@ RUNTIME_COMPOSE = ROOT / "deploy/enko/compose.dokploy.runtime.yml"
 DOCKERIGNORE = ROOT / "Dockerfile.enko.dockerignore"
 MIGRATIONS = ROOT / "migrations"
 PORTAL = ROOT / "deploy/enko/portal"
+E2E_DOCKERFILE = ROOT / "deploy/enko/Dockerfile.e2e"
+E2E_HARNESS = ROOT / "crates/ko-game/examples/e2e_moradon.rs"
 
 
 class EnkoDeploymentContractTests(unittest.TestCase):
@@ -81,6 +83,23 @@ class EnkoDeploymentContractTests(unittest.TestCase):
         self.assertIn("location = /healthz", nginx)
         self.assertIn("return 503", nginx)
         self.assertNotIn("players\":999", nginx)
+
+    def test_protocol_e2e_harness_covers_moradon_and_npcs_without_publishing_ports(self):
+        dockerfile = E2E_DOCKERFILE.read_text()
+        harness = E2E_HARNESS.read_text()
+        self.assertIn("--example e2e_moradon", dockerfile)
+        self.assertNotIn("EXPOSE", dockerfile)
+        for marker in (
+            "verify_login_server",
+            "verify_game_server",
+            "WizNewChar",
+            "WizSelChar",
+            "WizGamestart",
+            "WizReqNpcIn",
+            "zone != 21",
+            "version != 2603",
+        ):
+            self.assertIn(marker, harness)
 
     def test_build_context_excludes_runtime_secrets_and_git(self):
         text = DOCKERIGNORE.read_text()

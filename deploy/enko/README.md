@@ -22,7 +22,7 @@ POSTGRES_PASSWORD=test-only-url-safe-secret \
 
 ## Controlled local start
 
-Create an untracked `.env` from `.env.example` and generate a URL-safe secret. Do not commit it. Starting the stack applies all 238 migrations automatically before opening the game listeners.
+Create an untracked `.env` from `.env.example` and generate a URL-safe secret. Do not commit it. Starting the stack applies all 239 migrations automatically before opening the game listeners.
 
 ```bash
 docker compose --env-file deploy/enko/.env -f compose.enko.yml up -d --build
@@ -30,9 +30,20 @@ docker compose --env-file deploy/enko/.env -f compose.enko.yml up -d --build
 
 The initial deployment is internal-only. Publishing TCP `15001` and `15100-15109`, setting `GAME_SERVER_IP`, changing DNS, or connecting `enko.entegresis.com` requires a separate reviewed exposure plan.
 
-## Version note
+## Protocol E2E validation
 
-The repository describes v2603 client compatibility, while migration `20260315000002_game_version_2599.sql` intentionally sets the executable protocol version to `2599` for the referenced v2600 client and patch series. Do not overwrite this value until the exact EnKo client executable and `Server.ini` are tested together.
+Migration `20261129000001_enko_game_version_2603.sql` and the server fallback advertise protocol version `2603`. The executable harness in `crates/ko-game/examples/e2e_moradon.rs` validates the real TCP flow against disposable infrastructure:
+
+- Login Server AES negotiation and password-authenticated login
+- server list/select and advertised version `2603`
+- Game Server version/AES negotiation and login
+- nation selection, character list, character creation and character selection
+- both `WIZ_GAMESTART` phases in Moradon zone `21`
+- NPC-region discovery and a non-empty `WIZ_REQ_NPCIN` response
+
+Build it with `deploy/enko/Dockerfile.e2e` and run it only against a disposable database and an internal-only server container. Supply `ENKO_E2E_ACCOUNT`, `ENKO_E2E_PASSWORD`, and `ENKO_E2E_CHARACTER` at runtime; never commit those values. The test does not publish a host game port.
+
+The direct Game Server login path currently does not bind the successful Login Server session and does not validate its second login string. Keep game ports private until that server-side security gap is fixed.
 
 ## Backup and rollback
 
