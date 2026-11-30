@@ -7,6 +7,7 @@ DOCKERFILE = ROOT / "Dockerfile.enko"
 COMPOSE = ROOT / "compose.enko.yml"
 RUNTIME_COMPOSE = ROOT / "deploy/enko/compose.dokploy.runtime.yml"
 DOCKERIGNORE = ROOT / "Dockerfile.enko.dockerignore"
+MIGRATIONS = ROOT / "migrations"
 
 
 class EnkoDeploymentContractTests(unittest.TestCase):
@@ -64,6 +65,12 @@ class EnkoDeploymentContractTests(unittest.TestCase):
         self.assertIn("image: enko-migrator:31c4318", text)
         self.assertEqual(2, text.count("pull_policy: never"))
         self.assertNotRegex(text, r"(?m)^\s+ports:")
+
+    def test_enko_migration_sets_game_version_2603(self):
+        migration = MIGRATIONS / "20261129000001_enko_game_version_2603.sql"
+        text = migration.read_text()
+        self.assertIn("game_version = 2603", text)
+        self.assertIn("WHERE server_no = 1", text)
 
     def test_build_context_excludes_runtime_secrets_and_git(self):
         text = DOCKERIGNORE.read_text()
