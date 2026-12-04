@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+*.sqlite*
+target
+backups
+__pycache__
+.pytest_cache
+.vscode
+.idea
+portal

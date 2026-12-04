@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.93-bookworm AS builder
+
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+
+ENV CARGO_BUILD_JOBS=1
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --locked --release -p ko-server && \
+    cp target/release/ko-server /build/ko-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --uid 10001 --create-home --shell /usr/sbin/nologin koserver
+
+WORKDIR /opt/koserver
+COPY --from=builder --chown=koserver:koserver /build/ko-server ./ko-server
+COPY --chown=koserver:koserver migrations/ ./migrations/
+COPY --chown=koserver:koserver Map/ ./Map/
+COPY --chown=koserver:koserver Quests/ ./Quests/
+
+RUN chmod -R a-w /opt/koserver
+USER koserver
+
+ENV RUST_LOG=info \
+    BIND_IP=0.0.0.0 \
+    BIND_ADDR=0.0.0.0:15001 \
+    BASE_PORT=15100 \
+    GAME_SERVER_PORT=15001 \
+    MAP_DIR=./Map
+
+EXPOSE 15001 15100 15101 15102 15103 15104 15105 15106 15107 15108 15109
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10m --retries=5 \
+    CMD ["bash", "-ec", "</dev/tcp/127.0.0.1/15001 && </dev/tcp/127.0.0.1/15100"]
+CMD ["./ko-server"]

@@ -1,0 +1,2 @@
+# ENKO portal
+Separate application. Dockerfile build context is this directory, container port 80, domain enko.entegresis.com. Deploy via Dokploy without replacing Rust game server. /healthz is readiness check. /api/status expects {online:boolean,players:integer,clans:integer}; /api/rankings?type=players|clans|karus|elmorad expects array of {name:string,nation:string,points:number}. API deliberately returns 503 until real integration; account and download buttons report unavailable. No credentials collected. Do not expose database publicly.

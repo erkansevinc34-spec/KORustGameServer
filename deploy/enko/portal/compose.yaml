@@ -1,0 +1,6 @@
+services:
+  portal:
+    build: .
+    restart: unless-stopped
+    expose:
+      - '80'

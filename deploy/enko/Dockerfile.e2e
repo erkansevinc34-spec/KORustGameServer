@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.93-bookworm AS build
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --locked --release -p ko-game --example e2e_moradon && \
+    cp /build/target/release/examples/e2e_moradon /e2e_moradon
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /e2e_moradon /usr/local/bin/e2e_moradon
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/e2e_moradon"]

@@ -20,3 +20,6 @@ rand = { workspace = true }
 mlua = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+
+[dev-dependencies]
+lzf = { workspace = true }

@@ -20,8 +20,8 @@ use ko_protocol::{Opcode, Packet};
 use crate::session::{ClientSession, SessionState};
 
 /// Fallback version if server_settings is not loaded yet.
-/// v2600 client expects 2599 (0x0A27).
-pub const DEFAULT_SERVER_VERSION: u16 = 2599;
+/// EnKo v2603 deployment fallback when server_settings is unavailable.
+pub const DEFAULT_SERVER_VERSION: u16 = 2603;
 
 /// Resolve the game version from DB (server_settings.game_version).
 fn resolve_version(session: &ClientSession) -> u16 {
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn test_default_server_version() {
-        assert_eq!(DEFAULT_SERVER_VERSION, 2599);
+        assert_eq!(DEFAULT_SERVER_VERSION, 2603);
     }
 
     /// Wireshark-verified format: pvp(1) + version(2) + key_len(1) + key(16) + trailer(1) = 21.
@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(pkt.data.len(), 21);
         let mut r = PacketReader::new(&pkt.data);
         assert_eq!(r.read_u8(), Some(0));
-        assert_eq!(r.read_u16(), Some(2599));
+        assert_eq!(r.read_u16(), Some(2603));
         assert_eq!(r.read_u8(), Some(16));
         let mut read_key = [0u8; 16];
         for byte in &mut read_key {
