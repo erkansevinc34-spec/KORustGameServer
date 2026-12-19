@@ -497,6 +497,24 @@ fn is_random_patrol_enabled(is_monster: bool, search_range: u8, speed_1: u16) ->
     is_monster && search_range > 0 && speed_1 > 0
 }
 
+/// Radius around its spawn point that a monster may wander within.
+fn random_patrol_radius(search_range: u8, speed_1: u16) -> f32 {
+    let step = speed_1 as f32 * (MONSTER_SPEED as f32 / 1000.0);
+    (search_range as f32).max(step * 2.0)
+}
+
+/// Pick a random patrol destination inside a circle around the spawn point.
+fn random_patrol_destination<R: Rng + ?Sized>(
+    spawn_x: f32,
+    spawn_z: f32,
+    radius: f32,
+    rng: &mut R,
+) -> (f32, f32) {
+    let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+    let dist = rng.gen_range(0.0..=radius);
+    (spawn_x + angle.cos() * dist, spawn_z + angle.sin() * dist)
+}
+
 /// Return whether an NPC random-patrol destination is inside the loaded map.
 ///
 /// SMD tile values are event IDs (warp/object triggers), not terrain collision.
@@ -555,32 +573,30 @@ fn npc_standing(
     // and search_range > 0 and move_type = 1 (random)
     if is_random_patrol_enabled(tmpl.is_monster, tmpl.search_range, tmpl.speed_1) {
         let mut rng = rand::rngs::StdRng::from_entropy();
-        // MONSTER_SPEED = 1500, so factor = 1.5
-        let step_distance = tmpl.speed_1 as f32 * (MONSTER_SPEED as f32 / 1000.0);
+        let radius = random_patrol_radius(tmpl.search_range, tmpl.speed_1);
 
-        let pattern = ai.pattern_frame;
-        let (dest_x, dest_z) = if pattern >= 2 {
-            // Return to spawn point
-            (ai.spawn_x, ai.spawn_z)
-        } else {
-            let rand_x = rng.gen_range(-step_distance..=step_distance);
-            let rand_z = rng.gen_range(-step_distance..=step_distance);
-            (ai.cur_x + rand_x, ai.cur_z + rand_z)
-        };
-
-        // Keep patrol destinations inside map bounds. SMD event tile IDs are
-        // interactive triggers, not collision, so non-zero tiles remain valid.
-        let outside_map = world
-            .get_zone(ai.zone_id)
-            .and_then(|z| {
-                z.map_data
-                    .as_ref()
-                    .map(|m| !is_random_patrol_destination_allowed(m, dest_x, dest_z))
-            })
-            .unwrap_or(false);
-        if outside_map {
-            return Some(tmpl.stand_time as u64);
+        // Pick a target around the spawn point so monsters spread across the
+        // area instead of clustering on the exact spawn tile.
+        let mut destination = None;
+        for _ in 0..4 {
+            let candidate = random_patrol_destination(ai.spawn_x, ai.spawn_z, radius, &mut rng);
+            let outside_map = world
+                .get_zone(ai.zone_id)
+                .and_then(|z| {
+                    z.map_data.as_ref().map(|m| {
+                        !is_random_patrol_destination_allowed(m, candidate.0, candidate.1)
+                    })
+                })
+                .unwrap_or(false);
+            if !outside_map {
+                destination = Some(candidate);
+                break;
+            }
         }
+        let (dest_x, dest_z) = match destination {
+            Some(d) => d,
+            None => return Some(tmpl.stand_time as u64),
+        };
 
         // Packet speed = actual_distance / (MONSTER_SPEED/1000)
         let dx = dest_x - ai.cur_x;
@@ -604,7 +620,6 @@ fn npc_standing(
             s.dest_x = dest_x;
             s.dest_z = dest_z;
             s.state = NpcState::Moving;
-            s.pattern_frame = (pattern + 1) % 3;
         });
 
         return Some(tmpl.stand_time.max(1000) as u64);
@@ -3759,6 +3774,23 @@ mod tests {
         }
         // rate < 0.2 → 50% fail rate
         assert!(fails > 400, "Expected > 400 fails, got {}", fails);
+    }
+
+    #[test]
+    fn random_patrol_radius_uses_search_range_or_two_steps() {
+        assert_eq!(random_patrol_radius(10, 3), 10.0);
+        assert_eq!(random_patrol_radius(2, 6), 18.0);
+    }
+
+    #[test]
+    fn random_patrol_destination_stays_within_radius() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for _ in 0..200 {
+            let (x, z) = random_patrol_destination(100.0, 200.0, 12.0, &mut rng);
+            let dist = ((x - 100.0).powi(2) + (z - 200.0).powi(2)).sqrt();
+            assert!(dist <= 12.001, "distance {dist} exceeded patrol radius");
+        }
     }
 
     #[test]

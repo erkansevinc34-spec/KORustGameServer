@@ -1305,18 +1305,13 @@ impl WorldState {
             let base_z = spawn.top_z as f32;
             let range = spawn.spawn_range as f32;
 
-            for i in 0..num {
+            for _ in 0..num {
                 let nid = self.allocate_npc_id();
 
                 let (x, z) = if num == 1 || range <= 0.0 {
                     (base_x, base_z)
                 } else {
-                    let offset = (i as f32 / num as f32) * std::f32::consts::TAU;
-                    let scatter = range * 0.5;
-                    (
-                        base_x + offset.cos() * scatter,
-                        base_z + offset.sin() * scatter,
-                    )
+                    scatter_spawn_position(base_x, base_z, range, &mut rand::thread_rng())
                 };
 
                 let region_x = calc_region(x);
@@ -2462,6 +2457,40 @@ impl WorldState {
                 self.set_banish_of_winner(rows);
             }
             Err(e) => tracing::warn!("banish_of_winner load failed: {e}"),
+        }
+    }
+}
+
+/// Pick a random spawn position within `range` of the spawn point.
+///
+/// Previously all instances of a spawn were placed on a fixed circle of
+/// radius `range / 2`, which made monster packs look clustered on one spot.
+fn scatter_spawn_position<R: rand::Rng + ?Sized>(
+    base_x: f32,
+    base_z: f32,
+    range: f32,
+    rng: &mut R,
+) -> (f32, f32) {
+    let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+    let dist = rng.gen_range(0.0..=range.max(0.0));
+    (
+        base_x + angle.cos() * dist,
+        base_z + angle.sin() * dist,
+    )
+}
+
+#[cfg(test)]
+mod spawn_scatter_tests {
+    use super::scatter_spawn_position;
+    use rand::SeedableRng;
+
+    #[test]
+    fn scatter_stays_within_spawn_range() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        for _ in 0..100 {
+            let (x, z) = scatter_spawn_position(100.0, 200.0, 7.0, &mut rng);
+            let dist = ((x - 100.0).powi(2) + (z - 200.0).powi(2)).sqrt();
+            assert!(dist <= 7.001, "scatter distance {dist} exceeded spawn range");
         }
     }
 }
