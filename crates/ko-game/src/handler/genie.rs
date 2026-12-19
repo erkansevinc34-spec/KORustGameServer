@@ -223,6 +223,20 @@ async fn handle_info_request(
         GENIE_SAVE_OPTIONS => handle_save_options(session, r),
         GENIE_START_HANDLE => handle_genie_start(session).await,
         GENIE_STOP_HANDLE => handle_genie_stop(session).await,
+        GENIE_REMAINING_TIME => {
+            let sid = session.session_id();
+            let abs = session
+                .world()
+                .with_session(sid, |h| h.genie_time_abs)
+                .unwrap_or(0);
+            let hours = get_genie_hours(genie_remaining_from_abs(abs));
+            let mut resp = Packet::new(Opcode::WizGenie as u8);
+            resp.write_u8(GENIE_INFO_REQUEST);
+            resp.write_u8(GENIE_REMAINING_TIME);
+            resp.write_u16(hours);
+            session.send_packet(&resp).await?;
+            Ok(())
+        }
         _ => {
             debug!(
                 "[{}] WIZ_GENIE: InfoRequest unhandled sub={}",
@@ -341,10 +355,12 @@ async fn handle_load_options(session: &mut ClientSession) -> anyhow::Result<()> 
     let sid = session.session_id();
     let world = session.world();
 
-    // Get saved options from session data (or default zeros)
-    let options = world
+    // Get saved options from session data, padded/truncated to the fixed
+    // wire size the client expects (empty DB options used to send 0 bytes).
+    let mut options = world
         .with_session(sid, |h| h.genie_options.clone())
-        .unwrap_or_else(|| vec![0u8; GENIE_OPTIONS_SIZE]);
+        .unwrap_or_default();
+    options.resize(GENIE_OPTIONS_SIZE, 0);
 
     let mut resp = Packet::new(Opcode::WizGenie as u8);
     resp.write_u8(GENIE_INFO_REQUEST);
