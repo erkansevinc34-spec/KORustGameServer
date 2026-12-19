@@ -1,15 +1,17 @@
-//! Hibrit Car — headless player client (v1: presence).
+//! Hibrit Car — headless player client.
 //!
 //! Connects to the game server like a real client, creates its character if
-//! missing, enters the world and idles, keeping the session alive so other
-//! players see it standing in the zone.
+//! missing, enters the world and then acts as a "hybrid character":
+//!   * `HYBRID_MODE=follow` — walks after `HYBRID_TARGET` and keeps ~4m distance
+//!   * `HYBRID_MODE=attack` — closes in and melees `HYBRID_TARGET`
 //!
 //! Configuration: `HYBRID_BOTS="account:password:character:race:class;..."`.
 
 mod e2e_client;
 
+use std::collections::HashMap;
 use std::env;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use e2e_client::{
@@ -19,10 +21,16 @@ use e2e_client::{
 use ko_protocol::{AesCryption, Opcode, Packet, PacketReader};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const GAMESTART_DEADLINE: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_millis(200);
+const MOVE_SPEED: i16 = 60;
+const FOLLOW_DIST: f32 = 4.0;
+const ATTACK_DIST: f32 = 2.0;
+const ATTACK_INTERVAL: Duration = Duration::from_millis(1100);
 
 #[derive(Clone, Debug)]
 struct Spec {
@@ -33,10 +41,311 @@ struct Spec {
     class: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Follow,
+    Attack,
+}
+
+#[derive(Clone, Debug)]
+struct Entity {
+    name: String,
+    nation: u8,
+    x: f32,
+    z: f32,
+}
+
+struct Bot {
+    target: String,
+    mode: Mode,
+    my_sid: u32,
+    my_x: f32,
+    my_z: f32,
+    zone: u16,
+    entities: HashMap<u32, Entity>,
+    pending_req: Vec<u32>,
+    last_move: Instant,
+    last_attack: Instant,
+    last_req: Instant,
+    last_note: Instant,
+    op_counts: HashMap<u8, u64>,
+}
+
+impl Bot {
+    fn new(
+        target: String,
+        mode: Mode,
+        zone: u16,
+        my_sid: u32,
+        my_x: f32,
+        my_z: f32,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            target,
+            mode,
+            my_sid,
+            my_x,
+            my_z,
+            zone,
+            entities: HashMap::new(),
+            pending_req: Vec::new(),
+            last_move: now - Duration::from_secs(5),
+            last_attack: now - Duration::from_secs(5),
+            last_req: now - Duration::from_secs(5),
+            last_note: now - Duration::from_secs(30),
+            op_counts: HashMap::new(),
+        }
+    }
+
+    fn on_packet(&mut self, pkt: &ClientPacket, my_label: &str) {
+        *self.op_counts.entry(pkt.opcode).or_insert(0) += 1;
+        match pkt.opcode {
+            x if x == Opcode::WizMyInfo as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                if let Some(sid) = r.read_u32() {
+                    self.my_sid = sid;
+                }
+                let _name = r.read_sbyte_string().unwrap_or_default();
+                if let (Some(x), Some(z)) = (r.read_u16(), r.read_u16()) {
+                    self.my_x = x as f32 / 10.0;
+                    self.my_z = z as f32 / 10.0;
+                }
+                println!(
+                    "[{my_label}] myinfo sid={} pos=({:.1},{:.1}) zone={}",
+                    self.my_sid, self.my_x, self.my_z, self.zone
+                );
+            }
+            x if x == Opcode::WizUserInout as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let typ = r.read_u8().unwrap_or(0);
+                let _res = r.read_u8();
+                let Some(sid) = r.read_u32() else { return };
+                if typ == 2 {
+                    self.entities.remove(&sid);
+                    return;
+                }
+                if let Some(mut ent) = read_user_info(&mut r) {
+                    if typ == 2 {
+                        return;
+                    }
+                    ent.x = ent.x;
+                    self.entities.insert(sid, ent);
+                }
+            }
+            x if x == Opcode::WizMove as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let Some(sid) = r.read_u32() else { return };
+                let (Some(x), Some(z)) = (r.read_u16(), r.read_u16()) else {
+                    return;
+                };
+                let _y = r.read_u16();
+                let _speed = r.read_i16();
+                let _echo = r.read_u8();
+                let fx = x as f32 / 10.0;
+                let fz = z as f32 / 10.0;
+                if sid == self.my_sid {
+                    self.my_x = fx;
+                    self.my_z = fz;
+                } else if let Some(e) = self.entities.get_mut(&sid) {
+                    e.x = fx;
+                    e.z = fz;
+                }
+            }
+            x if x == Opcode::WizRegionChange as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                if r.read_u8() == Some(1) {
+                    let count = r.read_u16().unwrap_or(0);
+                    for _ in 0..count {
+                        if let Some(id) = r.read_u32() {
+                            if id != self.my_sid
+                                && !self.entities.contains_key(&id)
+                                && self.pending_req.len() < 40
+                                && !self.pending_req.contains(&id)
+                            {
+                                self.pending_req.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            x if x == Opcode::WizReqUserIn as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let count = r.read_u16().unwrap_or(0);
+                for _ in 0..count {
+                    let _marker = r.read_u8();
+                    let Some(sid) = r.read_u32() else { break };
+                    if let Some(ent) = read_user_info(&mut r) {
+                        self.entities.insert(sid, ent);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn tick(
+        &mut self,
+        wr: &mut tokio::net::tcp::OwnedWriteHalf,
+        aes: &AesCryption,
+        sequence: &mut u8,
+        my_label: &str,
+    ) -> Result<()> {
+        let now = Instant::now();
+
+        // Ask for info about unknown entities.
+        if !self.pending_req.is_empty() && now.duration_since(self.last_req) > Duration::from_secs(1)
+        {
+            let ids: Vec<u32> = self.pending_req.drain(..).take(20).collect();
+            let mut p = Packet::new(Opcode::WizReqUserIn as u8);
+            p.write_u16(ids.len() as u16);
+            for id in &ids {
+                p.write_u32(*id);
+            }
+            send_game(wr, aes, sequence, &p).await?;
+            self.last_req = now;
+        }
+
+        if now.duration_since(self.last_note) > Duration::from_secs(20) {
+            let names: Vec<String> = self
+                .entities
+                .iter()
+                .map(|(sid, e)| format!("{}({}/{:.0},{:.0})", e.name, sid, e.x, e.z))
+                .collect();
+            let ops: Vec<String> = self
+                .op_counts
+                .iter()
+                .map(|(k, v)| format!("{k:02X}:{v}"))
+                .collect();
+            println!(
+                "[{my_label}] state my=({:.0},{:.0}) entities={} [{}] ops=[{}]",
+                self.my_x,
+                self.my_z,
+                self.entities.len(),
+                names.join(", "),
+                ops.join(" ")
+            );
+            self.last_note = now;
+        }
+
+        let Some((tsid, tx, tz)) = self.find_target() else {
+            if now.duration_since(self.last_note) > Duration::from_secs(20) {
+                println!(
+                    "[{my_label}] target '{}' not in view (known entities: {})",
+                    self.target,
+                    self.entities.len()
+                );
+                self.last_note = now;
+            }
+            return Ok(());
+        };
+
+        let dx = tx - self.my_x;
+        let dz = tz - self.my_z;
+        let dist = (dx * dx + dz * dz).sqrt();
+
+        let want_dist = match self.mode {
+            Mode::Follow => FOLLOW_DIST,
+            Mode::Attack => ATTACK_DIST,
+        };
+
+        if dist > want_dist + 0.4 {
+            if now.duration_since(self.last_move) < Duration::from_millis(250) {
+                return Ok(());
+            }
+            if dist < 0.05 {
+                return Ok(());
+            }
+            let step = (dist - want_dist).min(3.0).max(0.3);
+            let nx = self.my_x + dx / dist * step;
+            let nz = self.my_z + dz / dist * step;
+            let mut p = Packet::new(Opcode::WizMove as u8);
+            p.write_u16((nx * 10.0) as u16);
+            p.write_u16((nz * 10.0) as u16);
+            p.write_u16(0);
+            p.write_i16(MOVE_SPEED);
+            p.write_u8(3); // echo = move
+            p.write_u16((self.my_x * 10.0) as u16);
+            p.write_u16((self.my_z * 10.0) as u16);
+            p.write_u16(0);
+            send_game(wr, aes, sequence, &p).await?;
+            self.my_x = nx;
+            self.my_z = nz;
+            self.last_move = now;
+            println!(
+                "[{my_label}] move -> ({nx:.1},{nz:.1}) target={tsid} dist={dist:.1} mode={:?}",
+                self.mode
+            );
+            return Ok(());
+        }
+
+        if self.mode == Mode::Attack
+            && dist <= ATTACK_DIST + 0.4
+            && now.duration_since(self.last_attack) >= ATTACK_INTERVAL
+        {
+            let mut p = Packet::new(Opcode::WizAttack as u8);
+            p.write_u8(1); // bType = normal melee
+            p.write_u8(1); // bResult (server overwrites)
+            p.write_u32(tsid);
+            p.write_i16(5000); // delaytime (must be >= weapon delay)
+            p.write_i16(1); // distance (client-computed; server checks real pos)
+            p.write_u8(0);
+            p.write_u8(0);
+            send_game(wr, aes, sequence, &p).await?;
+            self.last_attack = now;
+            println!("[{my_label}] attack -> {tsid} dist={dist:.1}");
+        }
+        Ok(())
+    }
+
+    fn find_target(&self) -> Option<(u32, f32, f32)> {
+        let needle = self.target.to_lowercase();
+        self.entities
+            .iter()
+            .find(|(_, e)| e.name.to_lowercase() == needle)
+            .map(|(sid, e)| (*sid, e.x, e.z))
+    }
+}
+
+fn read_user_info(r: &mut PacketReader) -> Option<Entity> {
+    let name = r.read_sbyte_string()?;
+    let nation = r.read_u8()?;
+    r.read_u8()?;
+    r.read_u8()?;
+    r.read_u8()?; // padding
+    let _clan_id = r.read_i16()?;
+    let _fame = r.read_u8()?;
+    let _alliance = r.read_u16()?;
+    let _clan_name = r.read_sbyte_string()?;
+    let _grade = r.read_u8()?;
+    let _ranking = r.read_u8()?;
+    let _mark_version = r.read_u16()?;
+    let _cape = r.read_u16()?;
+    let _cape_rgb = r.read_u32()?;
+    let _symbol = r.read_u8()?;
+    let _level = r.read_u8()?;
+    let _race = r.read_u8()?;
+    let _class = r.read_u16()?;
+    let x = r.read_u16()? as f32 / 10.0;
+    let z = r.read_u16()? as f32 / 10.0;
+    let _y = r.read_u16()?;
+    Some(Entity {
+        name,
+        nation,
+        x,
+        z,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let game_addr = env::var("ENKO_GAME_ADDR").unwrap_or_else(|_| "ko-server:15001".into());
     let raw = env::var("HYBRID_BOTS").context("HYBRID_BOTS is required")?;
+    let target = env::var("HYBRID_TARGET").unwrap_or_else(|_| "Bir".into());
+    let mode = match env::var("HYBRID_MODE").ok().as_deref() {
+        Some("attack") => Mode::Attack,
+        _ => Mode::Follow,
+    };
     let specs: Vec<Spec> = raw
         .split(';')
         .map(str::trim)
@@ -44,13 +353,20 @@ async fn main() -> Result<()> {
         .map(parse_spec)
         .collect::<Result<_>>()?;
 
-    println!("hybrid_bot: {} bot(s) -> {}", specs.len(), game_addr);
+    println!(
+        "hybrid_bot: {} bot(s) -> {} mode={:?} target={}",
+        specs.len(),
+        game_addr,
+        mode,
+        target
+    );
     let mut handles = Vec::new();
     for spec in specs {
         let addr = game_addr.clone();
+        let target = target.clone();
         handles.push(tokio::spawn(async move {
             loop {
-                if let Err(e) = run_bot(&addr, &spec).await {
+                if let Err(e) = run_bot(&addr, &spec, &target, mode).await {
                     eprintln!("[hybrid:{}] session ended: {e:#}", spec.character);
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -77,7 +393,7 @@ fn parse_spec(raw: &str) -> Result<Spec> {
     })
 }
 
-async fn run_bot(addr: &str, spec: &Spec) -> Result<()> {
+async fn run_bot(addr: &str, spec: &Spec, target: &str, mode: Mode) -> Result<()> {
     let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
 
@@ -159,7 +475,10 @@ async fn run_bot(addr: &str, spec: &Spec) -> Result<()> {
             );
         }
         let _refreshed = recv_server(&mut stream, &aes).await?;
-        println!("[hybrid:{}] character created (race={} class={})", spec.character, spec.race, spec.class);
+        println!(
+            "[hybrid:{}] character created (race={} class={})",
+            spec.character, spec.race, spec.class
+        );
     }
 
     // Select character
@@ -183,9 +502,12 @@ async fn run_bot(addr: &str, spec: &Spec) -> Result<()> {
     let mut phase1 = Packet::new(Opcode::WizGamestart as u8);
     phase1.write_u8(1);
     send_game(&mut stream, &aes, &mut sequence, &phase1).await?;
+    let my_label = format!("hybrid:{}", spec.character);
+    let mut bot = Bot::new(target.to_string(), mode, zone, 0, 0.0, 0.0);
     let mut saw_end = false;
     for _ in 0..5000 {
         let packet = timeout(GAMESTART_DEADLINE, recv_server(&mut stream, &aes)).await??;
+        bot.on_packet(&packet, &my_label);
         if packet.opcode == Opcode::WizGamestart as u8 && packet.data.is_empty() {
             saw_end = true;
             break;
@@ -201,21 +523,43 @@ async fn run_bot(addr: &str, spec: &Spec) -> Result<()> {
     send_game(&mut stream, &aes, &mut sequence, &phase2).await?;
     println!("[hybrid:{}] entered game (zone={zone})", spec.character);
 
-    // Stay online; drain whatever the server sends.
-    let mut seen = 0u64;
+    // Reader task -> channel (so the tick timer never cancels a partial frame).
+    let (mut rd, mut wr) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+    tokio::spawn(async move {
+        loop {
+            match read_frame(&mut rd).await {
+                Ok(frame) => {
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    println!(
+        "[{my_label}] boot sid={} pos=({:.1},{:.1}) entities={}",
+        bot.my_sid,
+        bot.my_x,
+        bot.my_z,
+        bot.entities.len()
+    );
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
-        let frame = timeout(Duration::from_secs(3600), read_frame(&mut stream))
-            .await
-            .context("idle timeout")??;
-        let packet = unpack_compressed(decode_server_frame(&aes, &frame)?)?;
-        seen += 1;
-        if seen <= 5 {
-            println!(
-                "[hybrid:{}] recv #{seen} opcode=0x{:02X} len={}",
-                spec.character,
-                packet.opcode,
-                packet.data.len()
-            );
+        tokio::select! {
+            _ = tick.tick() => {
+                bot.tick(&mut wr, &aes, &mut sequence, &my_label).await?;
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else { bail!("server closed connection") };
+                if let Ok(pkt) = unpack_compressed(decode_server_frame(&aes, &frame)?) {
+                    bot.on_packet(&pkt, &my_label);
+                }
+            }
         }
     }
 }
@@ -229,8 +573,8 @@ fn contains_ascii(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
-async fn send_game(
-    stream: &mut TcpStream,
+async fn send_game<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
     aes: &AesCryption,
     sequence: &mut u8,
     packet: &Packet,
@@ -243,7 +587,7 @@ async fn send_game(
     .await
 }
 
-async fn send_frame(stream: &mut TcpStream, frame: Vec<u8>) -> Result<()> {
+async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, frame: Vec<u8>) -> Result<()> {
     timeout(IO_TIMEOUT, stream.write_all(&frame)).await??;
     Ok(())
 }
