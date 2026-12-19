@@ -122,13 +122,11 @@ async fn handle_phase1(session: &mut ClientSession) -> anyhow::Result<()> {
                 crate::handler::genie::get_genie_hours_pub(remaining),
             );
 
-            let world = session.world();
-            let sid = session.session_id();
-            world.update_session(sid, |h| {
-                h.genie_time_abs = abs_ts;
-                h.genie_options = genie.genie_options;
-                h.genie_loaded = true;
-            });
+            // NOTE: phase 1 runs before the session is registered in
+            // WorldState, so stash for phase 2 (applied after upgrade).
+            session.pending_genie_time_abs = abs_ts;
+            session.pending_genie_options = genie.genie_options;
+            session.pending_genie_loaded = true;
 
             crate::handler::genie::get_genie_hours_pub(remaining)
         }
@@ -138,11 +136,7 @@ async fn handle_phase1(session: &mut ClientSession) -> anyhow::Result<()> {
                 session.addr(),
                 char_id,
             );
-            let world = session.world();
-            let sid = session.session_id();
-            world.update_session(sid, |h| {
-                h.genie_loaded = true;
-            });
+            session.pending_genie_loaded = true;
             0
         }
         Err(e) => {
@@ -160,12 +154,7 @@ async fn handle_phase1(session: &mut ClientSession) -> anyhow::Result<()> {
     let return_symbol_ok: u32 = if let Ok(Some(ret)) = return_result {
         let ok_val = ret.return_symbol_ok.unwrap_or(0) as u32;
         let time_val = ret.return_symbol_time.unwrap_or(0);
-        let world = session.world();
-        let sid = session.session_id();
-        world.update_session(sid, |h| {
-            h.return_symbol_ok = ok_val;
-            h.return_symbol_time = time_val;
-        });
+        session.pending_return_symbol = Some((ok_val, time_val));
         ok_val
     } else {
         0
@@ -177,16 +166,12 @@ async fn handle_phase1(session: &mut ClientSession) -> anyhow::Result<()> {
         session.world().daily_ops.insert(char_id.clone(), data);
     }
 
-    // Load user rankings (NP symbols)
+    // Load user rankings (NP symbols) — stashed for phase 2
     {
         let world = session.world();
-        let sid = session.session_id();
         let p_rank = world.get_user_personal_rank(&ch.str_user_id);
         let k_rank = world.get_user_knights_rank(&ch.str_user_id);
-        world.update_session(sid, |h| {
-            h.personal_rank = p_rank;
-            h.knights_rank = k_rank;
-        });
+        session.pending_ranks = Some((p_rank, k_rank));
     }
 
     // Build WIZ_MYINFO packet
@@ -726,12 +711,9 @@ async fn handle_phase2(session: &mut ClientSession) -> anyhow::Result<()> {
     };
     let items = items_result?;
 
-    // Load mute state from DB
+    // Load mute state from DB — stashed for after upgrade
     if ch.mute_status != 0 {
-        let world = session.world();
-        world.update_session(session.session_id(), |h| {
-            h.is_muted = true;
-        });
+        session.pending_muted = true;
     }
     let mut equipped = [0u32; 14];
     for item in &items {
@@ -919,6 +901,36 @@ async fn handle_phase2(session: &mut ClientSession) -> anyhow::Result<()> {
     // 2. Mark as in-game
     session.set_state(SessionState::InGame);
     tracing::info!("[{}] Phase2: upgrade OK, state=InGame", session.addr());
+
+    // 2b. Apply state loaded in phase 1 (before the session handle existed).
+    {
+        let sid = session.session_id();
+        let world = session.world().clone();
+        let g_abs = session.pending_genie_time_abs;
+        let g_opts = std::mem::take(&mut session.pending_genie_options);
+        let g_loaded = session.pending_genie_loaded;
+        let rs = session.pending_return_symbol.take();
+        let ranks = session.pending_ranks.take();
+        let muted = session.pending_muted;
+        world.update_session(sid, |h| {
+            if g_loaded {
+                h.genie_time_abs = g_abs;
+                h.genie_options = g_opts;
+                h.genie_loaded = true;
+            }
+            if let Some((ok_val, time_val)) = rs {
+                h.return_symbol_ok = ok_val;
+                h.return_symbol_time = time_val;
+            }
+            if let Some((p_rank, k_rank)) = ranks {
+                h.personal_rank = p_rank;
+                h.knights_rank = k_rank;
+            }
+            if muted {
+                h.is_muted = true;
+            }
+        });
+    }
 
     // 3. Register character info + position in world state
     let world = session.world().clone();

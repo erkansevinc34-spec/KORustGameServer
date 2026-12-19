@@ -421,12 +421,21 @@ async fn handle_genie_start(session: &mut ClientSession) -> anyhow::Result<()> {
         .with_session(sid, |h| (h.premium_in_use > 0, h.genie_time_abs))
         .unwrap_or((false, 0));
     if requires_premium && !has_premium {
+        tracing::warn!(
+            "[{}] WIZ_GENIE: start rejected — premium required",
+            session.addr()
+        );
         return Ok(());
     }
 
     // Time check — genie must have remaining time.
     let remaining = genie_remaining_from_abs(abs);
     if remaining == 0 {
+        tracing::warn!(
+            "[{}] WIZ_GENIE: start rejected — no remaining genie time (abs={})",
+            session.addr(),
+            abs
+        );
         return Ok(());
     }
 

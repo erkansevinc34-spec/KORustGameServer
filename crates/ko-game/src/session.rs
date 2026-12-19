@@ -94,6 +94,17 @@ pub struct ClientSession {
     // --- In-game: channel-based sending ---
     /// Outbound packet channel (Some after upgrade).
     tx: Option<mpsc::UnboundedSender<Arc<Packet>>>,
+
+    // --- Pending state loaded in GameStart phase 1 ---
+    // Phase 1 runs before `upgrade_to_ingame()` registers the session handle
+    // in WorldState, so `world.update_session()` is a no-op there. These
+    // fields carry the loaded values into phase 2, where they are applied.
+    pub(crate) pending_genie_time_abs: u32,
+    pub(crate) pending_genie_options: Vec<u8>,
+    pub(crate) pending_genie_loaded: bool,
+    pub(crate) pending_return_symbol: Option<(u32, i64)>,
+    pub(crate) pending_ranks: Option<(u8, u8)>,
+    pub(crate) pending_muted: bool,
 }
 
 impl ClientSession {
@@ -123,6 +134,12 @@ impl ClientSession {
             aes_owned: Some(AesCryption::new()),
             aes_shared: None,
             tx: None,
+            pending_genie_time_abs: 0,
+            pending_genie_options: Vec::new(),
+            pending_genie_loaded: false,
+            pending_return_symbol: None,
+            pending_ranks: None,
+            pending_muted: false,
         }
     }
 
