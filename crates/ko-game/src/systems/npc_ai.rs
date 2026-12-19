@@ -520,7 +520,7 @@ fn random_patrol_destination<R: Rng + ?Sized>(
 /// SMD tile values are event IDs (warp/object triggers), not terrain collision.
 /// Rejecting every non-zero event tile freezes monsters on most non-Moradon maps.
 fn is_random_patrol_destination_allowed(map: &crate::zone::MapData, x: f32, z: f32) -> bool {
-    map.is_valid_position(x, z)
+    map.is_valid_position(x, z) && !map.is_blocked(x, z)
 }
 
 /// NPC_STANDING state: Try to find enemies, or do random patrol movement.
@@ -598,11 +598,10 @@ fn npc_standing(
             None => return Some(tmpl.stand_time as u64),
         };
 
-        // Packet speed = actual_distance / (MONSTER_SPEED/1000)
-        let dx = dest_x - ai.cur_x;
-        let dz = dest_z - ai.cur_z;
-        let dist = (dx * dx + dz * dz).sqrt();
-        let pkt_speed = dist / (MONSTER_SPEED as f32 / 1000.0);
+        // Walk at the monster's configured speed regardless of destination
+        // distance; using distance/interval here makes long walks look like a
+        // sprint until the first step packet arrives.
+        let pkt_speed = tmpl.speed_1 as f32;
 
         // Send initial move packet to broadcast the movement
         send_npc_move(
@@ -686,6 +685,20 @@ fn npc_moving(
     let ratio = step_dist / remaining;
     let new_x = ai.cur_x + dx * ratio;
     let new_z = ai.cur_z + dz * ratio;
+    let blocked = world
+        .get_zone(ai.zone_id)
+        .and_then(|z| {
+            z.map_data
+                .as_ref()
+                .map(|m| m.is_blocked(new_x, new_z))
+        })
+        .unwrap_or(false);
+    if blocked {
+        world.update_npc_ai(npc_id, |s| {
+            s.state = NpcState::Standing;
+        });
+        return Some(tmpl.stand_time as u64);
+    }
     let new_rx = calc_region(new_x);
     let new_rz = calc_region(new_z);
 

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ko_protocol::smd::{SmdFile, WarpInfo};
+use ko_protocol::smd::{CollisionMesh, SmdFile, WarpInfo};
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 
@@ -226,12 +226,29 @@ pub struct ZoneAbilities {
 pub struct MapData {
     /// Parsed SMD file with event grid, warps, dimensions.
     smd: SmdFile,
+    /// Optional collision mesh used to keep monsters out of obstacles.
+    collision: Option<CollisionMesh>,
 }
 
 impl MapData {
     /// Create map data from a parsed SMD file.
     pub fn new(smd: SmdFile) -> Self {
-        Self { smd }
+        Self {
+            smd,
+            collision: None,
+        }
+    }
+
+    /// Create map data with an optional collision mesh.
+    pub fn with_collision(smd: SmdFile, collision: Option<CollisionMesh>) -> Self {
+        Self { smd, collision }
+    }
+
+    /// True when a world position is covered by a collision triangle.
+    pub fn is_blocked(&self, x: f32, z: f32) -> bool {
+        self.collision
+            .as_ref()
+            .is_some_and(|c| c.is_blocked(x, z))
     }
 
     /// Check if a world position is within map boundaries.

@@ -357,6 +357,123 @@ impl SmdFile {
     }
 }
 
+/// Triangle collision mesh parsed from the SMD collision section.
+///
+/// Used to keep spawned and wandering monsters out of trees, rocks and
+/// cliffs. Some maps ship an empty collision section; those report nothing
+/// blocked.
+#[derive(Debug, Clone, Default)]
+pub struct CollisionMesh {
+    vertices: Vec<[f32; 3]>,
+    cells: std::collections::HashMap<(i32, i32), Vec<Vec<[u32; 3]>>>,
+}
+
+impl CollisionMesh {
+    /// Parse the collision section from an SMD file.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let data = std::fs::read(path)?;
+        let mut reader = io::Cursor::new(&data);
+        let map_size = read_i32(&mut reader)?;
+        if map_size <= 0 || map_size > 10000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid map_size: {}", map_size),
+            ));
+        }
+        let _unit_dist = read_f32(&mut reader)?;
+        let height_bytes = map_size as i64 * map_size as i64 * 4;
+        reader.seek(SeekFrom::Current(height_bytes))?;
+
+        let map_width = read_f32(&mut reader)?;
+        let map_length = read_f32(&mut reader)?;
+        let face_count = read_i32(&mut reader)?;
+        if face_count < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative collision face count",
+            ));
+        }
+        let vertex_count = face_count as usize * 3;
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            let x = read_f32(&mut reader)?;
+            let y = read_f32(&mut reader)?;
+            let z = read_f32(&mut reader)?;
+            vertices.push([x, y, z]);
+        }
+
+        let cells_x = (map_width / CELL_MAIN_SIZE as f32).ceil() as i32;
+        let cells_z = (map_length / CELL_MAIN_SIZE as f32).ceil() as i32;
+        let mut cells = std::collections::HashMap::new();
+        for iz in 0..cells_z {
+            for ix in 0..cells_x {
+                let exists = read_u32(&mut reader)?;
+                if exists == 0 {
+                    continue;
+                }
+                let shape_count = read_i32(&mut reader)?;
+                if shape_count > 0 {
+                    reader.seek(SeekFrom::Current(shape_count as i64 * 2))?;
+                }
+                let mut subcells = Vec::with_capacity((CELL_MAIN_DEVIDE * CELL_MAIN_DEVIDE) as usize);
+                for _ in 0..(CELL_MAIN_DEVIDE * CELL_MAIN_DEVIDE) {
+                    let poly_count = read_i32(&mut reader)?.max(0);
+                    let mut polys = Vec::with_capacity(poly_count as usize);
+                    for _ in 0..poly_count {
+                        let a = read_u32(&mut reader)?;
+                        let b = read_u32(&mut reader)?;
+                        let c = read_u32(&mut reader)?;
+                        polys.push([a, b, c]);
+                    }
+                    subcells.push(polys);
+                }
+                cells.insert((ix, iz), subcells);
+            }
+        }
+        Ok(Self { vertices, cells })
+    }
+
+    /// True when the collision mesh covers this world position.
+    pub fn is_blocked(&self, x: f32, z: f32) -> bool {
+        if self.cells.is_empty() || x < 0.0 || z < 0.0 {
+            return false;
+        }
+        let cell_x = (x / CELL_MAIN_SIZE as f32) as i32;
+        let cell_z = (z / CELL_MAIN_SIZE as f32) as i32;
+        let Some(subcells) = self.cells.get(&(cell_x, cell_z)) else {
+            return false;
+        };
+        let lx = x - cell_x as f32 * CELL_MAIN_SIZE as f32;
+        let lz = z - cell_z as f32 * CELL_MAIN_SIZE as f32;
+        let sx = ((lx / CELL_SUB_SIZE as f32) as i32).clamp(0, CELL_MAIN_DEVIDE - 1);
+        let sz = ((lz / CELL_SUB_SIZE as f32) as i32).clamp(0, CELL_MAIN_DEVIDE - 1);
+        let Some(polys) = subcells.get((sz * CELL_MAIN_DEVIDE + sx) as usize) else {
+            return false;
+        };
+        for tri in polys {
+            let mut pts = [None; 3];
+            for (k, &vid) in tri.iter().enumerate() {
+                pts[k] = self.vertices.get(vid as usize).map(|v| (v[0], v[2]));
+            }
+            if let (Some(a), Some(b), Some(c)) = (pts[0], pts[1], pts[2]) {
+                if point_in_triangle(x, z, a, b, c) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn point_in_triangle(px: f32, pz: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let d1 = (px - b.0) * (a.1 - b.1) - (a.0 - b.0) * (pz - b.1);
+    let d2 = (px - c.0) * (b.1 - c.1) - (b.0 - c.0) * (pz - c.1);
+    let d3 = (px - a.0) * (c.1 - a.1) - (c.0 - a.0) * (pz - a.1);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
 /// Read a null-terminated string from a fixed-size buffer.
 fn read_null_terminated(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -436,6 +553,20 @@ mod tests {
         assert_eq!(smd.get_event_id(1, 1), 0);
         assert_eq!(smd.get_event_id(-1, 0), -1); // out of bounds
         assert_eq!(smd.get_event_id(10, 0), -1); // out of bounds
+    }
+
+    #[test]
+    fn collision_mesh_reports_points_inside_triangles() {
+        let mut subcells = vec![Vec::new(); 16];
+        // (11, 11) falls into sub-cell (sx=2, sz=2) => index 10.
+        subcells[10] = vec![[0, 1, 2]];
+        let mesh = CollisionMesh {
+            vertices: vec![[10.0, 0.0, 10.0], [14.0, 0.0, 10.0], [10.0, 0.0, 14.0]],
+            cells: std::collections::HashMap::from([((0, 0), subcells)]),
+        };
+        assert!(mesh.is_blocked(11.0, 11.0));
+        assert!(!mesh.is_blocked(13.0, 13.0));
+        assert!(!mesh.is_blocked(-1.0, 5.0));
     }
 
     #[test]

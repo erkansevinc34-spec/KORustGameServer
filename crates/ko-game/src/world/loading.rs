@@ -43,7 +43,7 @@ use ko_db::repositories::under_castle::UnderCastleRepository;
 use ko_db::repositories::zone::ZoneRepository;
 use ko_db::repositories::zone_rewards::ZoneRewardsRepository;
 use ko_db::DbPool;
-use ko_protocol::smd::SmdFile;
+use ko_protocol::smd::{CollisionMesh, SmdFile};
 
 use crate::npc::{NpcInstance, NpcTemplate};
 use crate::zone::{calc_region, ObjectEventInfo, ZoneState};
@@ -1180,7 +1180,14 @@ impl WorldState {
                 Ok(smd) => {
                     tracing::debug!(zone_id, smd_name = %row.smd_name, map_size = smd.map_size, map_width = smd.map_width, warps = smd.warps.len(), "SMD loaded");
                     smd_loaded += 1;
-                    Some(crate::zone::MapData::new(smd))
+                    let collision = match CollisionMesh::load(&smd_path) {
+                        Ok(mesh) => Some(mesh),
+                        Err(e) => {
+                            tracing::warn!(zone_id, smd_name = %row.smd_name, error = %e, "SMD collision mesh failed to parse");
+                            None
+                        }
+                    };
+                    Some(crate::zone::MapData::with_collision(smd, collision))
                 }
                 Err(e) => {
                     tracing::warn!(zone_id, smd_name = %row.smd_name, error = %e, "SMD file not found or failed to parse");
@@ -1311,7 +1318,20 @@ impl WorldState {
                 let (x, z) = if num == 1 || range <= 0.0 {
                     (base_x, base_z)
                 } else {
-                    scatter_spawn_position(base_x, base_z, range, &mut rand::thread_rng())
+                    let mut pos = (base_x, base_z);
+                    for _ in 0..8 {
+                        let candidate =
+                            scatter_spawn_position(base_x, base_z, range, &mut rand::thread_rng());
+                        let blocked = zone
+                            .map_data
+                            .as_ref()
+                            .is_some_and(|m| m.is_blocked(candidate.0, candidate.1));
+                        if !blocked {
+                            pos = candidate;
+                            break;
+                        }
+                    }
+                    pos
                 };
 
                 let region_x = calc_region(x);
