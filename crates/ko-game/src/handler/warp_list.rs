@@ -35,6 +35,23 @@ const DEFAULT_MAX_USERS: u16 = 150;
 use crate::npc_type_constants::MAX_OBJECT_RANGE;
 use crate::object_event_constants::OBJECT_WARP_GATE;
 
+/// Resolve SMD warp destination to an actual zone id.
+///
+/// SMD files shipped with the server use zone 19 for "Eslant" gates, while
+/// zone_info defines Karus Eslant as 11 and El Morad Eslant as 12.
+fn resolve_warp_dest_zone(dest_zone: u16, nation: i16) -> u16 {
+    match dest_zone {
+        11..=16 | 19 => {
+            if nation == 2 {
+                12
+            } else {
+                11
+            }
+        }
+        z => z,
+    }
+}
+
 /// Handle incoming WIZ_WARP_LIST from the client (SelectWarpList).
 /// The client sends `[u16 objectIndex] [u16 warpID]` after choosing a destination
 /// from the warp list UI.
@@ -159,8 +176,12 @@ pub async fn handle(session: &mut ClientSession, pkt: Packet) -> anyhow::Result<
         return Ok(());
     }
 
+    // Eslant zone redirect — SMD warp tables point to zone 19 while the
+    // actual Eslant zones are 11 (Karus) and 12 (El Morad).
+    let effective_dest_zone = resolve_warp_dest_zone(warp.dest_zone as u16, char_info.nation as i16);
+
     // Verify destination zone exists and is active
-    match world.get_zone(warp.dest_zone as u16) {
+    match world.get_zone(effective_dest_zone) {
         Some(z) => {
             let status = z.zone_info.as_ref().map(|i| i.status).unwrap_or(1);
             if status == 0 {
@@ -173,15 +194,6 @@ pub async fn handle(session: &mut ClientSession, pkt: Packet) -> anyhow::Result<
             return Ok(());
         }
     }
-
-    // Eslant zone redirect — all Eslant variants redirect to ZONE_KARUS_ESLANT (11).
-    //   if (isInKarusEslant(zoneid) || isInElmoradEslant(zoneid))
-    //       zoneid = ZONE_KARUS_ESLANT;
-    // Karus Eslant: 11, 13, 14 — Elmorad Eslant: 12, 15, 16
-    let effective_dest_zone = match warp.dest_zone {
-        11..=16 => 11u16, // All Eslant variants → zone 11
-        z => z as u16,
-    };
 
     // Add random offset within warp radius
     let (dest_x, dest_z, dest_zone) = {
@@ -270,8 +282,9 @@ pub async fn send_warp_list(session: &mut ClientSession, warp_group: i32) -> any
             continue;
         }
 
-        // Destination zone must exist and be active
-        match world.get_zone(warp.dest_zone as u16) {
+        // Destination zone must exist and be active (after Eslant remap)
+        let resolved_dest = resolve_warp_dest_zone(warp.dest_zone as u16, char_info.nation as i16);
+        match world.get_zone(resolved_dest) {
             Some(z) => {
                 let status = z.zone_info.as_ref().map(|i| i.status).unwrap_or(1);
                 if status == 0 {
@@ -309,7 +322,7 @@ pub async fn send_warp_list(session: &mut ClientSession, warp_group: i32) -> any
         result.write_u16(warp.warp_id as u16);
         result.write_string(&warp.name);
         result.write_string(&warp.announce);
-        result.write_u16(warp.dest_zone as u16);
+        result.write_u16(resolve_warp_dest_zone(warp.dest_zone as u16, char_info.nation as i16));
         result.write_u16(DEFAULT_MAX_USERS);
         result.write_u32(warp.pay);
     }
@@ -338,6 +351,15 @@ async fn send_select_fail(session: &mut ClientSession) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ko_protocol::{Opcode, Packet, PacketReader};
+
+    #[test]
+    fn eslant_warp_dest_is_remapped_by_nation() {
+        assert_eq!(resolve_warp_dest_zone(19, 1), 11);
+        assert_eq!(resolve_warp_dest_zone(19, 2), 12);
+        assert_eq!(resolve_warp_dest_zone(13, 1), 11);
+        assert_eq!(resolve_warp_dest_zone(15, 2), 12);
+        assert_eq!(resolve_warp_dest_zone(21, 1), 21);
+    }
 
     #[test]
     fn test_get_warp_list_packet_format() {
