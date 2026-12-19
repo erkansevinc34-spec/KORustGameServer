@@ -3296,6 +3296,8 @@ fn lua_npc_cast_skill(lua: &Lua, args: LuaMultiValue) -> LuaResult<bool> {
 
     // Apply type 4 (buff) effect — duration-based stat modifier
     // MagicInstance dispatches to ApplyType4 which registers ActiveBuff
+    let mut buff_duration: u16 = 0;
+    let mut buff_speed: i32 = 0;
     if skill_type == 4 {
         if let Some(t4) = w.get_magic_type4(skill_id as i32) {
             let s_skill = magic.as_ref().and_then(|m| m.skill).unwrap_or(0);
@@ -3313,6 +3315,11 @@ fn lua_npc_cast_skill(lua: &Lua, args: LuaMultiValue) -> LuaResult<bool> {
                 s_skill,
                 skill_id,
             );
+            // Same post-apply refresh the player-cast Type4 path does
+            w.set_user_ability(sid);
+            w.send_item_move_refresh(sid);
+            buff_duration = t4.duration.unwrap_or(0).max(0) as u16;
+            buff_speed = t4.speed.unwrap_or(0);
         }
     }
 
@@ -3323,12 +3330,17 @@ fn lua_npc_cast_skill(lua: &Lua, args: LuaMultiValue) -> LuaResult<bool> {
     pkt.write_u32(skill_id);
     pkt.write_u32(npc_id);
     pkt.write_u32(sid as u32);
+    // sData layout for MAGIC_EFFECTING (same as execute_type4):
+    //   [1] = bResult (1 = success, client applies the buff/effect)
+    //   [3] = buff duration (type4) or heal amount (type3)
+    //   [5] = buff speed value
+    let success_flag = if skill_type == 4 || heal_amount != 0 { 1 } else { 0 };
     pkt.write_u32(0); // sData[0]
-    pkt.write_u32(if heal_amount != 0 { 1 } else { 0 }); // sData[1] = success flag
+    pkt.write_u32(success_flag); // sData[1] = success flag
     pkt.write_u32(0); // sData[2]
-    pkt.write_u32(heal_amount as u32); // sData[3] = heal/damage amount
+    pkt.write_u32(if skill_type == 4 { buff_duration as u32 } else { heal_amount as u32 }); // sData[3]
     pkt.write_u32(0); // sData[4]
-    pkt.write_u32(0); // sData[5]
+    pkt.write_u32(buff_speed as u32); // sData[5]
     pkt.write_u32(0); // sData[6]
 
     // Use tokio::task::block_in_place to call async from sync context
