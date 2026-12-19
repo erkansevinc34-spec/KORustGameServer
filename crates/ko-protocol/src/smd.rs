@@ -433,6 +433,30 @@ impl CollisionMesh {
         Ok(Self { vertices, cells })
     }
 
+    /// Build a mesh from raw triangles (convenience for tests).
+    pub fn from_triangles(triangles: &[[[f32; 3]; 3]]) -> Self {
+        let mut vertices = Vec::with_capacity(triangles.len() * 3);
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<Vec<[u32; 3]>>> =
+            std::collections::HashMap::new();
+        for tri in triangles {
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(tri);
+            let cx = ((tri[0][0] + tri[1][0] + tri[2][0]) / 3.0 / CELL_MAIN_SIZE as f32) as i32;
+            let cz = ((tri[0][2] + tri[1][2] + tri[2][2]) / 3.0 / CELL_MAIN_SIZE as f32) as i32;
+            let sx = ((((tri[0][0] + tri[1][0] + tri[2][0]) / 3.0)
+                - cx as f32 * CELL_MAIN_SIZE as f32)
+                / CELL_SUB_SIZE as f32) as i32;
+            let sz = ((((tri[0][2] + tri[1][2] + tri[2][2]) / 3.0)
+                - cz as f32 * CELL_MAIN_SIZE as f32)
+                / CELL_SUB_SIZE as f32) as i32;
+            let sx = sx.clamp(0, CELL_MAIN_DEVIDE - 1) as usize;
+            let sz = sz.clamp(0, CELL_MAIN_DEVIDE - 1) as usize;
+            let subcells = cells.entry((cx, cz)).or_insert_with(|| vec![Vec::new(); 16]);
+            subcells[sz * CELL_MAIN_DEVIDE as usize + sx].push([base, base + 1, base + 2]);
+        }
+        Self { vertices, cells }
+    }
+
     /// True when the collision mesh covers this world position.
     pub fn is_blocked(&self, x: f32, z: f32) -> bool {
         if self.cells.is_empty() || x < 0.0 || z < 0.0 {

@@ -523,6 +523,33 @@ fn is_random_patrol_destination_allowed(map: &crate::zone::MapData, x: f32, z: f
     map.is_valid_position(x, z) && !map.is_blocked(x, z)
 }
 
+/// True when the straight segment between two points stays inside the map
+/// and does not cross a collision triangle (trees, rocks, cliffs).
+fn is_patrol_path_clear(
+    map: &crate::zone::MapData,
+    from_x: f32,
+    from_z: f32,
+    to_x: f32,
+    to_z: f32,
+) -> bool {
+    let dx = to_x - from_x;
+    let dz = to_z - from_z;
+    let dist = (dx * dx + dz * dz).sqrt();
+    if dist < f32::EPSILON {
+        return true;
+    }
+    let steps = (dist / 2.0).ceil().max(1.0) as usize;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let x = from_x + dx * t;
+        let z = from_z + dz * t;
+        if !map.is_valid_position(x, z) || map.is_blocked(x, z) {
+            return false;
+        }
+    }
+    true
+}
+
 /// NPC_STANDING state: Try to find enemies, or do random patrol movement.
 fn npc_standing(
     world: &WorldState,
@@ -585,21 +612,26 @@ fn npc_standing(
             (ai.cur_x, ai.cur_z)
         };
 
+        let zone = world.get_zone(ai.zone_id);
+        let map = zone.as_ref().and_then(|z| z.map_data.as_ref());
         let mut destination = None;
-        for _ in 0..4 {
+        for _ in 0..8 {
             let candidate = random_patrol_destination(center_x, center_z, radius, &mut rng);
-            let outside_map = world
-                .get_zone(ai.zone_id)
-                .and_then(|z| {
-                    z.map_data.as_ref().map(|m| {
-                        !is_random_patrol_destination_allowed(m, candidate.0, candidate.1)
-                    })
-                })
-                .unwrap_or(false);
-            if !outside_map {
-                destination = Some(candidate);
-                break;
+            let dx = candidate.0 - ai.cur_x;
+            let dz = candidate.1 - ai.cur_z;
+            if dx * dx + dz * dz < 2.25 {
+                continue; // too close to see any movement
             }
+            if let Some(m) = map {
+                if !is_random_patrol_destination_allowed(m, candidate.0, candidate.1) {
+                    continue;
+                }
+                if !is_patrol_path_clear(m, ai.cur_x, ai.cur_z, candidate.0, candidate.1) {
+                    continue;
+                }
+            }
+            destination = Some(candidate);
+            break;
         }
         let (dest_x, dest_z) = match destination {
             Some(d) => d,
@@ -3810,6 +3842,28 @@ mod tests {
             let dist = ((x - 100.0).powi(2) + (z - 200.0).powi(2)).sqrt();
             assert!(dist <= 12.001, "distance {dist} exceeded patrol radius");
         }
+    }
+
+    #[test]
+    fn patrol_path_rejects_collision_between_points() {
+        use crate::zone::MapData;
+        use ko_protocol::smd::{CollisionMesh, SmdFile};
+
+        let smd = SmdFile {
+            map_size: 8,
+            unit_dist: 4.0,
+            map_width: 28.0,
+            map_height: 28.0,
+            event_grid: vec![0; 64],
+            warps: vec![],
+            regene_events: vec![],
+        };
+        let mesh = CollisionMesh::from_triangles(&[[[10.0, 0.0, 8.0], [14.0, 0.0, 8.0], [12.0, 0.0, 14.0]]]);
+        let map = MapData::with_collision(smd, Some(mesh));
+
+        // A straight line through the triangle is blocked, a detour is clear.
+        assert!(!is_patrol_path_clear(&map, 5.0, 11.0, 20.0, 11.0));
+        assert!(is_patrol_path_clear(&map, 5.0, 2.0, 20.0, 2.0));
     }
 
     #[test]
