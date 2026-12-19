@@ -3261,9 +3261,15 @@ fn lua_npc_cast_skill(lua: &Lua, args: LuaMultiValue) -> LuaResult<bool> {
     };
 
     let npc_id = event_npc.nid;
-    let npc_ai = match w.get_npc_ai(npc_id) {
-        Some(a) => a,
-        None => return Ok(false),
+    // Quest/buff NPCs (e.g. Spirit Of Logos, type 47) have no AI state.
+    // Fall back to the NPC instance position instead of refusing to cast.
+    let (npc_zone_id, npc_region_x, npc_region_z) = match w.get_npc_ai(npc_id) {
+        Some(a) => (a.zone_id, a.region_x, a.region_z),
+        None => (
+            event_npc.zone_id,
+            crate::zone::calc_region(event_npc.x),
+            crate::zone::calc_region(event_npc.z),
+        ),
     };
 
     // Look up skill in magic table to apply actual effects
@@ -3331,9 +3337,9 @@ fn lua_npc_cast_skill(lua: &Lua, args: LuaMultiValue) -> LuaResult<bool> {
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async {
             w.broadcast_to_3x3(
-                npc_ai.zone_id,
-                npc_ai.region_x,
-                npc_ai.region_z,
+                npc_zone_id,
+                npc_region_x,
+                npc_region_z,
                 Arc::new(pkt),
                 None,
                 npc_event_room,
