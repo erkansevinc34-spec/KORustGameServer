@@ -574,12 +574,20 @@ fn npc_standing(
     if is_random_patrol_enabled(tmpl.is_monster, tmpl.search_range, tmpl.speed_1) {
         let mut rng = rand::rngs::StdRng::from_entropy();
         let radius = random_patrol_radius(tmpl.search_range, tmpl.speed_1);
+        let dist_from_spawn =
+            ((ai.cur_x - ai.spawn_x).powi(2) + (ai.cur_z - ai.spawn_z).powi(2)).sqrt();
 
-        // Pick a target around the spawn point so monsters spread across the
-        // area instead of clustering on the exact spawn tile.
+        // Roam around the current position, but head back toward spawn once
+        // the monster drifts beyond the leash.
+        let (center_x, center_z) = if dist_from_spawn > radius * 2.0 {
+            (ai.spawn_x, ai.spawn_z)
+        } else {
+            (ai.cur_x, ai.cur_z)
+        };
+
         let mut destination = None;
         for _ in 0..4 {
-            let candidate = random_patrol_destination(ai.spawn_x, ai.spawn_z, radius, &mut rng);
+            let candidate = random_patrol_destination(center_x, center_z, radius, &mut rng);
             let outside_map = world
                 .get_zone(ai.zone_id)
                 .and_then(|z| {
@@ -598,30 +606,17 @@ fn npc_standing(
             None => return Some(tmpl.stand_time as u64),
         };
 
-        // Walk at the monster's configured speed regardless of destination
-        // distance; using distance/interval here makes long walks look like a
-        // sprint until the first step packet arrives.
-        let pkt_speed = tmpl.speed_1 as f32;
-
-        // Send initial move packet to broadcast the movement
-        send_npc_move(
-            world,
-            npc_id,
-            ai.zone_id,
-            ai.region_x,
-            ai.region_z,
-            dest_x,
-            dest_z,
-            pkt_speed,
-        );
-
         world.update_npc_ai(npc_id, |s| {
             s.dest_x = dest_x;
             s.dest_z = dest_z;
             s.state = NpcState::Moving;
         });
 
-        return Some(tmpl.stand_time.max(1000) as u64);
+        // C++ parity: do not broadcast the whole destination from Standing.
+        // The Moving state sends one step packet per m_sSpeed tick, so the
+        // client animates from its current position instead of walking to a
+        // far target and rubber-banding back to each intermediate step.
+        return Some(MONSTER_SPEED);
     }
 
     // ── Gate NPC Logic ──────────────────────────────────────────────────
@@ -660,7 +655,18 @@ fn npc_moving(
     let remaining = (dx * dx + dz * dz).sqrt();
 
     if remaining <= step_dist || remaining < 0.5 {
-        // Arrived at destination — update position and go to standing
+        // Arrived at destination — broadcast the final position (speed 0)
+        // before updating region, matching C++ SendMoveResult on move end.
+        send_npc_move(
+            world,
+            npc_id,
+            ai.zone_id,
+            ai.region_x,
+            ai.region_z,
+            ai.dest_x,
+            ai.dest_z,
+            0.0,
+        );
         let new_rx = calc_region(ai.dest_x);
         let new_rz = calc_region(ai.dest_z);
 
