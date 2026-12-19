@@ -398,6 +398,27 @@ fn handle_save_options(
         h.genie_options = options.clone();
     });
 
+    // Persist immediately so options survive crashes / restarts, not only the
+    // 10-minute periodic save. Also refresh genie_time in the same row.
+    let pool = session.pool().clone();
+    let char_name = world
+        .get_character_info(sid)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let genie_abs = world
+        .with_session(sid, |h| h.genie_time_abs)
+        .unwrap_or(0);
+    if !char_name.is_empty() {
+        let db_val = genie_abs_to_db(genie_abs);
+        let opts = options.clone();
+        tokio::spawn(async move {
+            let repo = ko_db::repositories::user_data::UserDataRepository::new(&pool);
+            if let Err(e) = repo.save_genie_data(&char_name, db_val, &opts, 0).await {
+                tracing::warn!("GenieSaveOptions: failed to save genie data: {}", e);
+            }
+        });
+    }
+
     debug!(
         "[{}] WIZ_GENIE: SaveOptions ({} bytes)",
         session.addr(),
