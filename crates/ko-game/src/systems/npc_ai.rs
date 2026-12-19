@@ -490,6 +490,21 @@ fn npc_live(world: &WorldState, npc_id: NpcId, ai: &NpcAiState, tmpl: &NpcTempla
     Some(tmpl.stand_time as u64)
 }
 
+/// Return whether this template may use random patrol movement.
+/// Static world NPCs such as gates and village monuments can have non-zero
+/// speed/search values in the data, but only monsters should wander.
+fn is_random_patrol_enabled(is_monster: bool, search_range: u8, speed_1: u16) -> bool {
+    is_monster && search_range > 0 && speed_1 > 0
+}
+
+/// Return whether an NPC random-patrol destination is inside the loaded map.
+///
+/// SMD tile values are event IDs (warp/object triggers), not terrain collision.
+/// Rejecting every non-zero event tile freezes monsters on most non-Moradon maps.
+fn is_random_patrol_destination_allowed(map: &crate::zone::MapData, x: f32, z: f32) -> bool {
+    map.is_valid_position(x, z)
+}
+
 /// NPC_STANDING state: Try to find enemies, or do random patrol movement.
 fn npc_standing(
     world: &WorldState,
@@ -538,7 +553,7 @@ fn npc_standing(
 
     // Random movement -- only if users are nearby (GetUserInView check)
     // and search_range > 0 and move_type = 1 (random)
-    if tmpl.search_range > 0 && tmpl.speed_1 > 0 {
+    if is_random_patrol_enabled(tmpl.is_monster, tmpl.search_range, tmpl.speed_1) {
         let mut rng = rand::rngs::StdRng::from_entropy();
         // MONSTER_SPEED = 1500, so factor = 1.5
         let step_distance = tmpl.speed_1 as f32 * (MONSTER_SPEED as f32 / 1000.0);
@@ -553,15 +568,17 @@ fn npc_standing(
             (ai.cur_x + rand_x, ai.cur_z + rand_z)
         };
 
-        // Check if destination is walkable before moving there
-        let zone = world.get_zone(ai.zone_id);
-        let is_blocked = zone
-            .as_ref()
-            .and_then(|z| z.map_data.as_ref())
-            .map(|m| !m.is_movable(dest_x, dest_z))
+        // Keep patrol destinations inside map bounds. SMD event tile IDs are
+        // interactive triggers, not collision, so non-zero tiles remain valid.
+        let outside_map = world
+            .get_zone(ai.zone_id)
+            .and_then(|z| {
+                z.map_data
+                    .as_ref()
+                    .map(|m| !is_random_patrol_destination_allowed(m, dest_x, dest_z))
+            })
             .unwrap_or(false);
-        if is_blocked {
-            // Destination hits a wall -- stay standing, try again next tick
+        if outside_map {
             return Some(tmpl.stand_time as u64);
         }
 
@@ -3742,6 +3759,31 @@ mod tests {
         }
         // rate < 0.2 → 50% fail rate
         assert!(fails > 400, "Expected > 400 fails, got {}", fails);
+    }
+
+    #[test]
+    fn random_patrol_is_limited_to_monsters() {
+        assert!(is_random_patrol_enabled(true, 14, 3));
+        assert!(!is_random_patrol_enabled(false, 14, 3));
+    }
+
+    #[test]
+    fn random_patrol_allows_smd_event_tiles_inside_map_bounds() {
+        use crate::zone::MapData;
+        use ko_protocol::smd::SmdFile;
+
+        let map = MapData::new(SmdFile {
+            map_size: 4,
+            unit_dist: 4.0,
+            map_width: 12.0,
+            map_height: 12.0,
+            event_grid: vec![73; 16],
+            warps: vec![],
+            regene_events: vec![],
+        });
+
+        assert!(is_random_patrol_destination_allowed(&map, 6.0, 6.0));
+        assert!(!is_random_patrol_destination_allowed(&map, 12.0, 6.0));
     }
 
     #[test]
