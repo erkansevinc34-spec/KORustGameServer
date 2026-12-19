@@ -78,6 +78,8 @@ struct Bot {
     aggro: Option<(u32, Instant)>,
     control_path: Option<String>,
     last_ctrl: Instant,
+    attack_interval: Duration,
+    attack_delay: i16,
 }
 
 impl Bot {
@@ -113,6 +115,8 @@ impl Bot {
             aggro: None,
             control_path: std::env::var("HYBRID_CONTROL").ok(),
             last_ctrl: now - Duration::from_secs(5),
+            attack_interval: ATTACK_INTERVAL,
+            attack_delay: 5000,
         }
     }
 
@@ -177,6 +181,12 @@ impl Bot {
                 else {
                     return;
                 };
+                if hp != self.hp {
+                    println!(
+                        "[{my_label}] hp {}/{} (attacker={})",
+                        hp, max_hp, attacker
+                    );
+                }
                 self.max_hp = max_hp;
                 self.hp = hp;
                 if attacker != 0xFFFF_FFFF && attacker != self.my_sid && attacker != 0 {
@@ -186,6 +196,7 @@ impl Bot {
                     if !self.dead {
                         self.dead = true;
                         self.died_at = Some(Instant::now());
+                        self.aggro = None;
                         println!("[{my_label}] died (hp=0)");
                     }
                 } else if self.dead {
@@ -259,14 +270,23 @@ impl Bot {
                             } else {
                                 Mode::Follow
                             };
+                            let new_interval = parts
+                                .get(3)
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .map(Duration::from_millis)
+                                .unwrap_or(ATTACK_INTERVAL);
                             if new_target != self.target || new_mode != self.mode {
                                 println!(
-                                    "[{my_label}] control: target={} mode={:?}",
-                                    new_target, new_mode
+                                    "[{my_label}] control: target={} mode={:?} interval={}ms",
+                                    new_target,
+                                    new_mode,
+                                    new_interval.as_millis()
                                 );
                             }
                             self.target = new_target;
                             self.mode = new_mode;
+                            self.attack_interval = new_interval;
+                            self.attack_delay = new_interval.as_millis().min(60000) as i16;
                         }
                     }
                 }
@@ -384,13 +404,13 @@ impl Bot {
 
         if mode == Mode::Attack
             && dist <= ATTACK_DIST + 0.4
-            && now.duration_since(self.last_attack) >= ATTACK_INTERVAL
+            && now.duration_since(self.last_attack) >= self.attack_interval
         {
             let mut p = Packet::new(Opcode::WizAttack as u8);
             p.write_u8(1); // bType = normal melee
             p.write_u8(1); // bResult (server overwrites)
             p.write_u32(tsid);
-            p.write_i16(5000); // delaytime (must be >= weapon delay)
+            p.write_i16(self.attack_delay.max(100)); // delaytime (must be >= weapon delay)
             p.write_i16(1); // distance (client-computed; server checks real pos)
             p.write_u8(0);
             p.write_u8(0);
