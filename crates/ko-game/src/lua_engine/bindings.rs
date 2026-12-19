@@ -4421,10 +4421,29 @@ fn lua_kill_npc_event(lua: &Lua, uid: i32) -> LuaResult<()> {
         return Ok(());
     }
 
-    w.kill_npc_by_runtime_id(event_nid as u32);
+    let nid = event_nid as u32;
+    // Quest/buff NPCs (e.g. Spirit Of Logos) are regular world spawns and
+    // have no AI respawn loop. Schedule them back after being consumed.
+    let respawn = w.get_npc_instance(nid).and_then(|n| {
+        if n.is_monster {
+            None
+        } else {
+            Some((n.proto_id, n.zone_id, n.x, n.z))
+        }
+    });
+
+    w.kill_npc_by_runtime_id(nid);
     w.update_session(sid, |h| {
         h.event_nid = 0;
     });
+
+    if let Some((proto_id, zone_id, x, z)) = respawn {
+        let world = Arc::clone(&w);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            world.spawn_event_npc(proto_id, false, zone_id, x, z, 1);
+        });
+    }
 
     Ok(())
 }
