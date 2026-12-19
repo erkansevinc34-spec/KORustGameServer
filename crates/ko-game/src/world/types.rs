@@ -223,6 +223,21 @@ pub(crate) fn map_act_type(act_type: u8) -> u8 {
     }
 }
 
+/// Monsters outside Moradon (zones 21..=25) aggro on sight regardless of
+/// the template act_type. Town/passive templates only apply inside Moradon.
+pub(crate) fn monster_aggressive(is_monster: bool, act_type: u8, zone_id: u16) -> bool {
+    !matches!(act_type, 1..=4) || (is_monster && !matches!(zone_id, 21..=25))
+}
+
+/// Effective attack type stored in NpcAiState for a monster.
+pub(crate) fn monster_attack_type(is_monster: bool, act_type: u8, zone_id: u16) -> u8 {
+    if is_monster && !matches!(zone_id, 21..=25) {
+        1 // ATROCITY_ATTACK_TYPE
+    } else {
+        map_act_type(act_type)
+    }
+}
+
 /// Check if an NPC type is a gate/object type that needs gate AI logic.
 /// Gate types: NPC_GATE(50), NPC_PHOENIX_GATE(51), NPC_SPECIAL_GATE(52),
 /// NPC_VICTORY_GATE(53), NPC_OBJECT_WOOD(54), NPC_GATE_LEVER(55),
@@ -3466,6 +3481,15 @@ mod types_tests {
 
     /// map_act_type: 1-4 → tender(0), others → atrocity(1).
     #[test]
+    fn monsters_are_aggressive_outside_moradon() {
+        assert!(monster_aggressive(true, 1, 1));
+        assert!(monster_aggressive(true, 1, 71));
+        assert!(!monster_aggressive(true, 1, 21));
+        assert!(!monster_aggressive(false, 1, 1));
+        assert_eq!(monster_attack_type(true, 1, 1), 1);
+        assert_eq!(monster_attack_type(true, 1, 21), 0);
+    }
+
     fn test_map_act_type() {
         assert_eq!(map_act_type(1), 0);
         assert_eq!(map_act_type(4), 0);
