@@ -69,6 +69,15 @@ struct Bot {
     last_req: Instant,
     last_note: Instant,
     op_counts: HashMap<u8, u64>,
+    my_name: String,
+    hp: i16,
+    max_hp: i16,
+    dead: bool,
+    died_at: Option<Instant>,
+    last_respawn: Instant,
+    aggro: Option<(u32, Instant)>,
+    control_path: Option<String>,
+    last_ctrl: Instant,
 }
 
 impl Bot {
@@ -95,6 +104,15 @@ impl Bot {
             last_req: now - Duration::from_secs(5),
             last_note: now - Duration::from_secs(30),
             op_counts: HashMap::new(),
+            my_name: String::new(),
+            hp: 0,
+            max_hp: 0,
+            dead: false,
+            died_at: None,
+            last_respawn: now - Duration::from_secs(5),
+            aggro: None,
+            control_path: std::env::var("HYBRID_CONTROL").ok(),
+            last_ctrl: now - Duration::from_secs(5),
         }
     }
 
@@ -152,6 +170,40 @@ impl Bot {
                     e.z = fz;
                 }
             }
+            x if x == Opcode::WizHpChange as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let (Some(max_hp), Some(hp), Some(attacker)) =
+                    (r.read_i16(), r.read_i16(), r.read_u32())
+                else {
+                    return;
+                };
+                self.max_hp = max_hp;
+                self.hp = hp;
+                if attacker != 0xFFFF_FFFF && attacker != self.my_sid && attacker != 0 {
+                    self.aggro = Some((attacker, Instant::now()));
+                }
+                if hp <= 0 {
+                    if !self.dead {
+                        self.dead = true;
+                        self.died_at = Some(Instant::now());
+                        println!("[{my_label}] died (hp=0)");
+                    }
+                } else if self.dead {
+                    self.dead = false;
+                }
+            }
+            x if x == Opcode::WizDead as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                if let Some(dead_id) = r.read_u32() {
+                    if dead_id == self.my_sid {
+                        if !self.dead {
+                            self.dead = true;
+                            self.died_at = Some(Instant::now());
+                            println!("[{my_label}] died (WIZ_DEAD)");
+                        }
+                    }
+                }
+            }
             x if x == Opcode::WizRegionChange as u8 => {
                 let mut r = PacketReader::new(&pkt.data);
                 if r.read_u8() == Some(1) {
@@ -193,6 +245,46 @@ impl Bot {
     ) -> Result<()> {
         let now = Instant::now();
 
+        // Per-bot control file (name target mode) reloaded every 2s.
+        if let Some(path) = &self.control_path {
+            if now.duration_since(self.last_ctrl) > Duration::from_secs(2) {
+                self.last_ctrl = now;
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    for line in content.lines() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 3 && parts[0].eq_ignore_ascii_case(&self.my_name) {
+                            let new_target = parts[1].to_string();
+                            let new_mode = if parts[2] == "attack" {
+                                Mode::Attack
+                            } else {
+                                Mode::Follow
+                            };
+                            if new_target != self.target || new_mode != self.mode {
+                                println!(
+                                    "[{my_label}] control: target={} mode={:?}",
+                                    new_target, new_mode
+                                );
+                            }
+                            self.target = new_target;
+                            self.mode = new_mode;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dead → respawn via WIZ_REGENE type 1 (restores HP to full).
+        if self.dead {
+            if now.duration_since(self.last_respawn) > Duration::from_secs(2) {
+                let mut p = Packet::new(Opcode::WizRegene as u8);
+                p.write_u8(1);
+                send_game(wr, aes, sequence, &p).await?;
+                self.last_respawn = now;
+                println!("[{my_label}] respawn requested");
+            }
+            return Ok(());
+        }
+
         // Ask for info about unknown entities.
         if !self.pending_req.is_empty() && now.duration_since(self.last_req) > Duration::from_secs(1)
         {
@@ -228,7 +320,18 @@ impl Bot {
             self.last_note = now;
         }
 
-        let Some((tsid, tx, tz)) = self.find_target() else {
+        // Retaliation: whoever damaged us becomes the attack target for 20s.
+        let (mode, target_pos) = match self.aggro {
+            Some((sid, at))
+                if at.elapsed() < Duration::from_secs(20) && self.entities.contains_key(&sid) =>
+            {
+                let e = &self.entities[&sid];
+                (Mode::Attack, Some((sid, e.x, e.z)))
+            }
+            _ => (self.mode, self.find_target()),
+        };
+
+        let Some((tsid, tx, tz)) = target_pos else {
             if now.duration_since(self.last_note) > Duration::from_secs(20) {
                 println!(
                     "[{my_label}] target '{}' not in view (known entities: {})",
@@ -244,7 +347,7 @@ impl Bot {
         let dz = tz - self.my_z;
         let dist = (dx * dx + dz * dz).sqrt();
 
-        let want_dist = match self.mode {
+        let want_dist = match mode {
             Mode::Follow => FOLLOW_DIST,
             Mode::Attack => ATTACK_DIST,
         };
@@ -274,12 +377,12 @@ impl Bot {
             self.last_move = now;
             println!(
                 "[{my_label}] move -> ({nx:.1},{nz:.1}) target={tsid} dist={dist:.1} mode={:?}",
-                self.mode
+                mode
             );
             return Ok(());
         }
 
-        if self.mode == Mode::Attack
+        if mode == Mode::Attack
             && dist <= ATTACK_DIST + 0.4
             && now.duration_since(self.last_attack) >= ATTACK_INTERVAL
         {
@@ -504,6 +607,7 @@ async fn run_bot(addr: &str, spec: &Spec, target: &str, mode: Mode) -> Result<()
     send_game(&mut stream, &aes, &mut sequence, &phase1).await?;
     let my_label = format!("hybrid:{}", spec.character);
     let mut bot = Bot::new(target.to_string(), mode, zone, 0, 0.0, 0.0);
+    bot.my_name = spec.character.clone();
     let mut saw_end = false;
     for _ in 0..5000 {
         let packet = timeout(GAMESTART_DEADLINE, recv_server(&mut stream, &aes)).await??;
