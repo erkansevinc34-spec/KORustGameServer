@@ -55,6 +55,94 @@ struct Entity {
     z: f32,
 }
 
+#[derive(Clone, Debug)]
+struct SkillSlot {
+    id: u32,
+    name: &'static str,
+    recast: Duration,
+    range: f32,
+    mp: u16,
+    next_use: Instant,
+}
+
+fn skill(id: u32, name: &'static str, recast: u32, range: f32, mp: u16) -> SkillSlot {
+    SkillSlot {
+        id,
+        name,
+        recast: Duration::from_millis(recast as u64 * 90),
+        range,
+        mp,
+        next_use: Instant::now(),
+    }
+}
+
+/// Per-class rotation, see docs/HYBRID_CAR_PLAYBOOK.md (USKO 83 classic builds).
+/// Returns (attack skills, self-heal skills, attack standoff distance in metres).
+fn class_kit(class: u16) -> (Vec<SkillSlot>, Vec<SkillSlot>, f32) {
+    match class % 100 {
+        6 => (
+            vec![
+                skill(106580, "Hell Blade", 8, 0.0, 400),
+                skill(106570, "Howling Sword", 8, 0.0, 400),
+                skill(106575, "Blooding", 210, 0.0, 350),
+                skill(106560, "Sword Dancing", 5, 0.0, 300),
+                skill(106555, "Thrust", 5, 0.0, 200),
+                skill(106557, "Sword Aura", 5, 0.0, 250),
+            ],
+            vec![],
+            2.0,
+        ),
+        8 => (
+            vec![
+                skill(108655, "Spike", 112, 0.0, 100),
+                skill(108670, "Bloody Beast", 52, 0.0, 100),
+                skill(108635, "Thrust", 102, 0.0, 50),
+                skill(108615, "Pierce", 102, 0.0, 20),
+                skill(108620, "Shock", 52, 0.0, 20),
+            ],
+            vec![],
+            2.0,
+        ),
+        10 => (
+            vec![
+                skill(110575, "Igzination", 150, 25.0, 390),
+                skill(110570, "Incineration", 213, 20.0, 390),
+                skill(110557, "Fire Impact", 203, 25.0, 220),
+                skill(110551, "Pillar of Fire", 53, 25.0, 160),
+                skill(110535, "Fire Blast", 43, 35.0, 150),
+            ],
+            vec![],
+            10.0,
+        ),
+        12 => (
+            vec![
+                skill(112703, "Malice", 74, 25.0, 40),
+                skill(112745, "Parasite", 74, 25.0, 100),
+                skill(112760, "Massive", 104, 25.0, 180),
+                skill(112551, "Hellish", 30, 0.0, 120),
+                skill(112542, "Ruin", 20, 0.0, 100),
+            ],
+            vec![
+                skill(112545, "Superior Healing", 0, 25.0, 320),
+                skill(112554, "Complete Healing", 54, 25.0, 960),
+            ],
+            2.0,
+        ),
+        15 => (
+            vec![
+                skill(115572, "Critical Bleeding", 20, 0.0, 500),
+                skill(115560, "Slice Cutting", 10, 0.0, 350),
+                skill(115548, "Quickbleeding", 20, 0.0, 300),
+                skill(115563, "Hammer Ledge", 20, 0.0, 450),
+                skill(115503, "Smash", 50, 0.0, 30),
+            ],
+            vec![skill(115700, "Minor Healing", 20, 25.0, 100)],
+            2.0,
+        ),
+        _ => (vec![], vec![], 2.0),
+    }
+}
+
 struct Bot {
     target: String,
     mode: Mode,
@@ -80,6 +168,12 @@ struct Bot {
     last_ctrl: Instant,
     attack_interval: Duration,
     attack_delay: i16,
+    skills: Vec<SkillSlot>,
+    heals: Vec<SkillSlot>,
+    standoff: f32,
+    last_cast: Instant,
+    mp: i16,
+    mp_known: bool,
 }
 
 impl Bot {
@@ -90,8 +184,10 @@ impl Bot {
         my_sid: u32,
         my_x: f32,
         my_z: f32,
+        class: u16,
     ) -> Self {
         let now = Instant::now();
+        let (skills, heals, standoff) = class_kit(class);
         Self {
             target,
             mode,
@@ -117,6 +213,12 @@ impl Bot {
             last_ctrl: now - Duration::from_secs(5),
             attack_interval: ATTACK_INTERVAL,
             attack_delay: 5000,
+            skills,
+            heals,
+            standoff,
+            last_cast: now - Duration::from_secs(5),
+            mp: 0,
+            mp_known: false,
         }
     }
 
@@ -172,6 +274,35 @@ impl Bot {
                 } else if let Some(e) = self.entities.get_mut(&sid) {
                     e.x = fx;
                     e.z = fz;
+                }
+            }
+            x if x == Opcode::WizMspChange as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let (Some(_max_mp), Some(mp)) = (r.read_i16(), r.read_i16()) else {
+                    return;
+                };
+                self.mp = mp;
+                self.mp_known = true;
+            }
+            x if x == Opcode::WizMagicProcess as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                let sub = r.read_u8().unwrap_or(0);
+                if sub == 4 {
+                    // MAGIC_FAIL: back off 6s on the failed skill
+                    if let (Some(skill_id), Some(caster)) = (r.read_u32(), r.read_u32()) {
+                        if (caster & 0xFFFF) == (self.my_sid & 0xFFFF) {
+                            let until = Instant::now() + Duration::from_millis(1500);
+                            for s in self.skills.iter_mut().chain(self.heals.iter_mut()) {
+                                if s.id == skill_id {
+                                    s.next_use = until;
+                                    println!(
+                                        "[{my_label}] skill FAILED: {}({}) -> backoff 1.5s",
+                                        s.name, s.id
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             x if x == Opcode::WizHpChange as u8 => {
@@ -369,7 +500,7 @@ impl Bot {
 
         let want_dist = match mode {
             Mode::Follow => FOLLOW_DIST,
-            Mode::Attack => ATTACK_DIST,
+            Mode::Attack => self.standoff.max(ATTACK_DIST),
         };
 
         if dist > want_dist + 0.4 {
@@ -402,6 +533,58 @@ impl Bot {
             return Ok(());
         }
 
+        // ── Casting gate: never start a cast while moving (server sets cast_failed) ──
+        let idle_ok = now.duration_since(self.last_move) >= Duration::from_millis(700);
+        let cast_gap_ok = now.duration_since(self.last_cast) >= Duration::from_millis(650);
+
+        // ── Self heal (priest / kurian) ─────────────────────────────
+        if idle_ok
+            && cast_gap_ok
+            && self.max_hp > 0
+            && self.hp > 0
+            && (self.hp as i32) * 100 / (self.max_hp as i32) < 60
+        {
+            if let Some(i) = self.heals.iter().position(|s| {
+                now >= s.next_use && (!self.mp_known || self.mp as i32 >= s.mp as i32)
+            }) {
+                let (id, name, recast) = {
+                    let s = &self.heals[i];
+                    (s.id, s.name, s.recast)
+                };
+                send_magic(wr, aes, sequence, 1, id, self.my_sid, self.my_sid).await?;
+                send_magic(wr, aes, sequence, 3, id, self.my_sid, self.my_sid).await?;
+                self.heals[i].next_use = now + recast;
+                self.last_cast = now;
+                println!("[{my_label}] heal {name} hp={}/{}", self.hp, self.max_hp);
+                return Ok(());
+            }
+        }
+
+        // ── Class skill rotation ────────────────────────────────────
+        if mode == Mode::Attack && idle_ok && cast_gap_ok {
+            if let Some(i) = self.skills.iter().position(|s| {
+                now >= s.next_use
+                    && (!self.mp_known || self.mp as i32 >= s.mp as i32)
+                    && dist
+                        <= if s.range > 0.0 {
+                            s.range
+                        } else {
+                            ATTACK_DIST + 0.4
+                        }
+            }) {
+                let (id, name, recast) = {
+                    let s = &self.skills[i];
+                    (s.id, s.name, s.recast)
+                };
+                send_magic(wr, aes, sequence, 1, id, self.my_sid, tsid).await?;
+                send_magic(wr, aes, sequence, 3, id, self.my_sid, tsid).await?;
+                self.skills[i].next_use = now + recast;
+                self.last_cast = now;
+                println!("[{my_label}] skill {name}({id}) -> {tsid} dist={dist:.1}");
+                return Ok(());
+            }
+        }
+
         if mode == Mode::Attack
             && dist <= ATTACK_DIST + 0.4
             && now.duration_since(self.last_attack) >= self.attack_interval
@@ -428,6 +611,27 @@ impl Bot {
             .find(|(_, e)| e.name.to_lowercase() == needle)
             .map(|(sid, e)| (*sid, e.x, e.z))
     }
+}
+
+async fn send_magic(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    aes: &AesCryption,
+    sequence: &mut u8,
+    sub_opcode: u8,
+    skill_id: u32,
+    caster: u32,
+    target: u32,
+) -> Result<()> {
+    let mut p = Packet::new(Opcode::WizMagicProcess as u8);
+    p.write_u8(sub_opcode);
+    p.write_u32(skill_id);
+    p.write_u32(caster);
+    p.write_u32(target);
+    for _ in 0..7 {
+        p.write_u32(0);
+    }
+    send_game(wr, aes, sequence, &p).await?;
+    Ok(())
 }
 
 fn read_user_info(r: &mut PacketReader) -> Option<Entity> {
@@ -626,7 +830,7 @@ async fn run_bot(addr: &str, spec: &Spec, target: &str, mode: Mode) -> Result<()
     phase1.write_u8(1);
     send_game(&mut stream, &aes, &mut sequence, &phase1).await?;
     let my_label = format!("hybrid:{}", spec.character);
-    let mut bot = Bot::new(target.to_string(), mode, zone, 0, 0.0, 0.0);
+    let mut bot = Bot::new(target.to_string(), mode, zone, 0, 0.0, 0.0, spec.class);
     bot.my_name = spec.character.clone();
     let mut saw_end = false;
     for _ in 0..5000 {
