@@ -456,7 +456,7 @@ async fn handle_genie_start(session: &mut ClientSession) -> anyhow::Result<()> {
     let mut region_pkt = Packet::new(Opcode::WizGenie as u8);
     region_pkt.write_u8(GENIE_INFO_REQUEST);
     region_pkt.write_u8(GENIE_ACTIVATED);
-    region_pkt.write_u32(sid as u32);
+    region_pkt.write_u16(sid);
     region_pkt.write_u8(1); // active
 
     if let Some((pos, event_room)) = world.with_session(sid, |h| (h.position, h.event_room)) {
@@ -508,7 +508,7 @@ pub(crate) async fn handle_genie_stop(session: &mut ClientSession) -> anyhow::Re
     let mut region_pkt = Packet::new(Opcode::WizGenie as u8);
     region_pkt.write_u8(GENIE_INFO_REQUEST);
     region_pkt.write_u8(GENIE_ACTIVATED);
-    region_pkt.write_u32(sid as u32);
+    region_pkt.write_u16(sid);
     region_pkt.write_u8(0); // inactive
 
     if let Some((pos, event_room)) = world.with_session(sid, |h| (h.position, h.event_room)) {
@@ -599,7 +599,7 @@ pub fn check_genie_time_tick(
             let mut region_pkt = Packet::new(Opcode::WizGenie as u8);
             region_pkt.write_u8(GENIE_INFO_REQUEST);
             region_pkt.write_u8(GENIE_ACTIVATED);
-            region_pkt.write_u32(sid as u32);
+            region_pkt.write_u16(sid);
             region_pkt.write_u8(0);
             if let Some(pos) = world.get_position(sid) {
                 world.broadcast_to_zone(pos.zone_id, Arc::new(region_pkt), None);
@@ -689,13 +689,13 @@ mod tests {
         let mut pkt = Packet::new(Opcode::WizGenie as u8);
         pkt.write_u8(GENIE_INFO_REQUEST);
         pkt.write_u8(GENIE_ACTIVATED);
-        pkt.write_u32(42); // session ID
+        pkt.write_u16(42); // session ID
         pkt.write_u8(1); // active
 
         let mut r = PacketReader::new(&pkt.data);
         assert_eq!(r.read_u8(), Some(GENIE_INFO_REQUEST));
         assert_eq!(r.read_u8(), Some(GENIE_ACTIVATED));
-        assert_eq!(r.read_u32(), Some(42));
+        assert_eq!(r.read_u16(), Some(42));
         assert_eq!(r.read_u8(), Some(1));
         assert_eq!(r.remaining(), 0);
 
@@ -703,13 +703,13 @@ mod tests {
         let mut pkt2 = Packet::new(Opcode::WizGenie as u8);
         pkt2.write_u8(GENIE_INFO_REQUEST);
         pkt2.write_u8(GENIE_ACTIVATED);
-        pkt2.write_u32(42);
+        pkt2.write_u16(42);
         pkt2.write_u8(0); // inactive
 
         let mut r2 = PacketReader::new(&pkt2.data);
         assert_eq!(r2.read_u8(), Some(GENIE_INFO_REQUEST));
         assert_eq!(r2.read_u8(), Some(GENIE_ACTIVATED));
-        assert_eq!(r2.read_u32(), Some(42));
+        assert_eq!(r2.read_u16(), Some(42));
         assert_eq!(r2.read_u8(), Some(0));
         assert_eq!(r2.remaining(), 0);
     }
