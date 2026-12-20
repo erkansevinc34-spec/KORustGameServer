@@ -55,6 +55,17 @@ struct Entity {
     z: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PartyMember {
+    name: String,
+    hp: i16,
+    max_hp: i16,
+    mp: i16,
+    max_mp: i16,
+    class: u16,
+    nation: u8,
+}
+
 #[derive(Clone, Debug)]
 struct SkillSlot {
     id: u32,
@@ -174,6 +185,15 @@ struct Bot {
     last_cast: Instant,
     mp: i16,
     mp_known: bool,
+    // party / auto battle
+    party: HashMap<u32, PartyMember>,
+    outbox: Vec<Packet>,
+    auto_mode: bool,
+    mates: Vec<String>,
+    leader_name: String,
+    invited: Vec<(String, Instant)>,
+    last_invite: Instant,
+    my_nation: u8,
 }
 
 impl Bot {
@@ -185,6 +205,10 @@ impl Bot {
         my_x: f32,
         my_z: f32,
         class: u16,
+        auto_mode: bool,
+        mates: Vec<String>,
+        leader_name: String,
+        my_nation: u8,
     ) -> Self {
         let now = Instant::now();
         let (skills, heals, standoff) = class_kit(class);
@@ -219,6 +243,14 @@ impl Bot {
             last_cast: now - Duration::from_secs(5),
             mp: 0,
             mp_known: false,
+            party: HashMap::new(),
+            outbox: Vec::new(),
+            auto_mode,
+            mates,
+            leader_name,
+            invited: Vec::new(),
+            last_invite: Instant::now(),
+            my_nation,
         }
     }
 
@@ -305,6 +337,112 @@ impl Bot {
                     }
                 }
             }
+            x if x == Opcode::WizParty as u8 => {
+                let mut r = PacketReader::new(&pkt.data);
+                match r.read_u8().unwrap_or(0) {
+                    0x02 => {
+                        // PARTY_PERMIT (invitation): [u32 leader_sid][string leader_name]
+                        if let (Some(leader_sid), Some(leader_name)) =
+                            (r.read_u32(), r.read_string())
+                        {
+                            println!(
+                                "[{my_label}] party invite from {leader_name}({leader_sid})"
+                            );
+                            if self.auto_mode {
+                                let mut p = Packet::new(Opcode::WizParty as u8);
+                                p.write_u8(0x02);
+                                p.write_u8(1); // accept
+                                self.outbox.push(p);
+                            }
+                        }
+                    }
+                    0x03 => {
+                        // PARTY_INSERT: [i16 result] + member info
+                        let result = r.read_i16().unwrap_or(0);
+                        if result != 1 {
+                            println!("[{my_label}] party error {result}");
+                            return;
+                        }
+                        let fields = (
+                            r.read_u32(),
+                            r.read_u8(),
+                            r.read_string(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_u8(),
+                            r.read_u16(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_u8(),
+                        );
+                        if let (
+                            Some(sid),
+                            Some(_idx),
+                            Some(name),
+                            Some(max_hp),
+                            Some(hp),
+                            Some(_level),
+                            Some(class),
+                            Some(max_mp),
+                            Some(mp),
+                            Some(nation),
+                        ) = fields
+                        {
+                            println!(
+                                "[{my_label}] party member {name} sid={sid} hp={hp}/{max_hp} mp={mp}/{max_mp} class={class} nation={nation}"
+                            );
+                            self.party.insert(
+                                sid,
+                                PartyMember {
+                                    name,
+                                    hp,
+                                    max_hp,
+                                    mp,
+                                    max_mp,
+                                    class,
+                                    nation,
+                                },
+                            );
+                        }
+                    }
+                    0x04 => {
+                        // PARTY_REMOVE: [u32 sid]
+                        if let Some(sid) = r.read_u32() {
+                            if let Some(m) = self.party.remove(&sid) {
+                                println!("[{my_label}] party member left: {}", m.name);
+                            }
+                            if sid == self.my_sid {
+                                self.party.clear();
+                            }
+                        }
+                    }
+                    0x05 => {
+                        println!("[{my_label}] party disbanded");
+                        self.party.clear();
+                        self.invited.clear();
+                    }
+                    0x06 => {
+                        // PARTY_HPCHANGE: [u32 sid][i16 max_hp][i16 hp][i16 max_mp][i16 mp]
+                        if let (Some(sid), Some(max_hp), Some(hp), Some(max_mp), Some(mp)) = (
+                            r.read_u32(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i16(),
+                            r.read_i16(),
+                        ) {
+                            if let Some(m) = self.party.get_mut(&sid) {
+                                m.max_hp = max_hp;
+                                m.hp = hp;
+                                m.max_mp = max_mp;
+                                m.mp = mp;
+                            }
+                        }
+                    }
+                    other => {
+                        println!("[{my_label}] party sub 0x{other:02X}");
+                    }
+                }
+            }
             x if x == Opcode::WizHpChange as u8 => {
                 let mut r = PacketReader::new(&pkt.data);
                 let (Some(max_hp), Some(hp), Some(attacker)) =
@@ -341,7 +479,13 @@ impl Bot {
                         if !self.dead {
                             self.dead = true;
                             self.died_at = Some(Instant::now());
+                            self.aggro = None;
                             println!("[{my_label}] died (WIZ_DEAD)");
+                        }
+                    } else if let Some((tgt, _)) = self.aggro {
+                        if tgt == dead_id {
+                            self.aggro = None;
+                            println!("[{my_label}] target {dead_id} died -> aggro cleared");
                         }
                     }
                 }
@@ -386,6 +530,49 @@ impl Bot {
         my_label: &str,
     ) -> Result<()> {
         let now = Instant::now();
+
+        // Flush queued packets (party accepts etc.)
+        if !self.outbox.is_empty() {
+            let pkts: Vec<Packet> = self.outbox.drain(..).collect();
+            for p in pkts {
+                send_game(wr, aes, sequence, &p).await?;
+            }
+        }
+
+        // Party leader invites mates (staggered, retried every 15s).
+        if self.auto_mode
+            && !self.mates.is_empty()
+            && self.my_name.eq_ignore_ascii_case(&self.leader_name)
+            && now.duration_since(self.last_invite) >= Duration::from_millis(1500)
+        {
+            self.invited
+                .retain(|(_, at)| at.elapsed() < Duration::from_secs(15));
+            let next = self
+                .mates
+                .iter()
+                .find(|m| {
+                    !self
+                        .party
+                        .values()
+                        .any(|p| p.name.eq_ignore_ascii_case(m))
+                        && !self
+                            .invited
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case(m))
+                })
+                .cloned();
+            if let Some(m) = next {
+                self.last_invite = now;
+                self.invited.push((m.clone(), now));
+                let mut p = Packet::new(Opcode::WizParty as u8);
+                // 0x01 creates the party (leader not in a party yet), 0x03 invites into it
+                p.write_u8(if self.party.is_empty() { 0x01 } else { 0x03 });
+                p.write_string(&m);
+                p.write_u8(0);
+                send_game(wr, aes, sequence, &p).await?;
+                println!("[{my_label}] party invite -> {m}");
+            }
+        }
 
         // Per-bot control file (name target mode) reloaded every 2s.
         if let Some(path) = &self.control_path {
@@ -436,6 +623,10 @@ impl Bot {
             return Ok(());
         }
 
+        if self.try_party_heal(wr, aes, sequence, my_label, now).await? {
+            return Ok(());
+        }
+
         // Ask for info about unknown entities.
         if !self.pending_req.is_empty() && now.duration_since(self.last_req) > Duration::from_secs(1)
         {
@@ -479,7 +670,17 @@ impl Bot {
                 let e = &self.entities[&sid];
                 (Mode::Attack, Some((sid, e.x, e.z)))
             }
-            _ => (self.mode, self.find_target()),
+            _ => {
+                if self.auto_mode {
+                    if let Some(t) = self.find_enemy() {
+                        (Mode::Attack, Some(t))
+                    } else {
+                        (self.mode, self.find_target())
+                    }
+                } else {
+                    (self.mode, self.find_target())
+                }
+            }
         };
 
         let Some((tsid, tx, tz)) = target_pos else {
@@ -604,6 +805,85 @@ impl Bot {
         Ok(())
     }
 
+    async fn try_party_heal(
+        &mut self,
+        wr: &mut tokio::net::tcp::OwnedWriteHalf,
+        aes: &AesCryption,
+        sequence: &mut u8,
+        my_label: &str,
+        now: Instant,
+    ) -> Result<bool> {
+        if !self.auto_mode || self.heals.is_empty() || self.party.is_empty() {
+            return Ok(false);
+        }
+        let idle_ok = now.duration_since(self.last_move) >= Duration::from_millis(700);
+        let cast_gap_ok = now.duration_since(self.last_cast) >= Duration::from_millis(650);
+        if !idle_ok || !cast_gap_ok {
+            return Ok(false);
+        }
+        let mut worst: Option<(u32, i32)> = None;
+        for (sid, m) in self.party.iter() {
+            if m.max_hp <= 0 || m.hp <= 0 {
+                continue;
+            }
+            let pct = m.hp as i32 * 100 / m.max_hp as i32;
+            if pct >= 75 {
+                continue;
+            }
+            let Some(e) = self.entities.get(sid) else { continue };
+            let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
+            if d > 24.0 {
+                continue;
+            }
+            if worst.map(|(_, wp)| pct < wp).unwrap_or(true) {
+                worst = Some((*sid, pct));
+            }
+        }
+        let Some((sid, pct)) = worst else { return Ok(false) };
+        let order: Vec<usize> = if pct < 35 {
+            (0..self.heals.len()).rev().collect()
+        } else {
+            (0..self.heals.len()).collect()
+        };
+        let mut chosen = None;
+        for i in order {
+            let sl = &self.heals[i];
+            if now >= sl.next_use && (!self.mp_known || self.mp as i32 >= sl.mp as i32) {
+                chosen = Some(i);
+                break;
+            }
+        }
+        let Some(i) = chosen else { return Ok(false) };
+        let (id, name, recast) = {
+            let sl = &self.heals[i];
+            (sl.id, sl.name, sl.recast)
+        };
+        send_magic(wr, aes, sequence, 1, id, self.my_sid, sid).await?;
+        send_magic(wr, aes, sequence, 3, id, self.my_sid, sid).await?;
+        self.heals[i].next_use = now + recast;
+        self.last_cast = now;
+        println!("[{my_label}] party heal {name} -> {sid} pct={pct}");
+        Ok(true)
+    }
+
+    /// Nearest enemy player (different nation) within 60 m.
+    fn find_enemy(&self) -> Option<(u32, f32, f32)> {
+        let mut best: Option<(u32, f32, f32, f32)> = None;
+        for (sid, e) in &self.entities {
+            if e.nation == self.my_nation || e.name.is_empty() {
+                continue;
+            }
+            let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
+            if d > 60.0 {
+                continue;
+            }
+            if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
+                best = Some((*sid, e.x, e.z, d));
+            }
+        }
+        best.map(|(s, x, z, _)| (s, x, z))
+    }
+
     fn find_target(&self) -> Option<(u32, f32, f32)> {
         let needle = self.target.to_lowercase();
         self.entities
@@ -679,6 +959,14 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(parse_spec)
         .collect::<Result<_>>()?;
+    let auto_mode = matches!(
+        env::var("HYBRID_AUTO").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let roster = match env::var("HYBRID_ROSTER") {
+        Ok(path) => load_roster(&path),
+        Err(_) => HashMap::new(),
+    };
 
     println!(
         "hybrid_bot: {} bot(s) -> {} mode={:?} target={}",
@@ -688,12 +976,21 @@ async fn main() -> Result<()> {
         target
     );
     let mut handles = Vec::new();
-    for spec in specs {
+    let stagger_ms: u64 = env::var("HYBRID_STAGGER_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for (idx, spec) in specs.into_iter().enumerate() {
+        if stagger_ms > 0 && idx > 0 {
+            tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+        }
         let addr = game_addr.clone();
         let target = target.clone();
+        let mates = party_mates(&roster, &spec.character);
+        let leader = party_leader(&roster, &spec.character);
         handles.push(tokio::spawn(async move {
             loop {
-                if let Err(e) = run_bot(&addr, &spec, &target, mode).await {
+                if let Err(e) = run_bot(&addr, &spec, &target, mode, auto_mode, mates.clone(), leader.clone()).await {
                     eprintln!("[hybrid:{}] session ended: {e:#}", spec.character);
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -720,7 +1017,67 @@ fn parse_spec(raw: &str) -> Result<Spec> {
     })
 }
 
-async fn run_bot(addr: &str, spec: &Spec, target: &str, mode: Mode) -> Result<()> {
+#[derive(Clone, Debug, Default)]
+struct RosterEntry {
+    party: String,
+    kind: String,
+    role: String,
+    leader: bool,
+}
+
+/// Load roster TSV: name  nation  class  party  kind  role
+fn load_roster(path: &str) -> HashMap<String, RosterEntry> {
+    let mut out = HashMap::new();
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in content.lines().skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 7 {
+            out.insert(
+                f[0].to_string(),
+                RosterEntry {
+                    party: f[3].to_string(),
+                    kind: f[4].to_string(),
+                    role: f[5].to_string(),
+                    leader: f[6].trim() == "1",
+                },
+            );
+        }
+    }
+    out
+}
+
+fn party_mates(roster: &HashMap<String, RosterEntry>, name: &str) -> Vec<String> {
+    let Some(me) = roster.get(name) else {
+        return Vec::new();
+    };
+    if me.party.is_empty() || me.party == "-" {
+        return Vec::new();
+    }
+    roster
+        .iter()
+        .filter(|(n, e)| e.party == me.party && !n.eq_ignore_ascii_case(name))
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+fn party_leader(roster: &HashMap<String, RosterEntry>, name: &str) -> String {
+    match roster.get(name) {
+        Some(e) if e.leader => name.to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn run_bot(
+    addr: &str,
+    spec: &Spec,
+    target: &str,
+    mode: Mode,
+    auto_mode: bool,
+    mates: Vec<String>,
+    leader_name: String,
+) -> Result<()> {
     let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
 
@@ -830,7 +1187,20 @@ async fn run_bot(addr: &str, spec: &Spec, target: &str, mode: Mode) -> Result<()
     phase1.write_u8(1);
     send_game(&mut stream, &aes, &mut sequence, &phase1).await?;
     let my_label = format!("hybrid:{}", spec.character);
-    let mut bot = Bot::new(target.to_string(), mode, zone, 0, 0.0, 0.0, spec.class);
+    let my_nation = if spec.class >= 200 { 2 } else { 1 };
+    let mut bot = Bot::new(
+        target.to_string(),
+        mode,
+        zone,
+        0,
+        0.0,
+        0.0,
+        spec.class,
+        auto_mode,
+        mates,
+        leader_name,
+        my_nation,
+    );
     bot.my_name = spec.character.clone();
     let mut saw_end = false;
     for _ in 0..5000 {

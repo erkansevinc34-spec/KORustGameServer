@@ -87,6 +87,37 @@ const WINDOW_DURATION: Duration = Duration::from_secs(1);
 /// player cannot exceed the chat rate by spreading messages across channels.
 const CHAT_GROUP_KEY: u8 = 0xFF;
 
+// ── Env overrides (defaults keep production behaviour unchanged) ────────
+fn max_conn_per_ip() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RATE_LIMIT_MAX_CONN_PER_IP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5)
+    })
+}
+
+fn soft_pps() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RATE_LIMIT_SOFT_PPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100)
+    })
+}
+
+fn critical_pps() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RATE_LIMIT_CRITICAL_PPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300)
+    })
+}
+
 /// Get the per-opcode rate limit for a given opcode.
 ///
 /// Returns the maximum allowed packets per second for the opcode.
@@ -208,23 +239,23 @@ impl RateLimiter {
     /// Register a new connection from an IP address.
     ///
     /// Returns `Err(RateLimitError::TooManyConnections)` if the IP already
-    /// has `MAX_CONNECTIONS_PER_IP` active connections.
+    /// has `max_conn_per_ip()` active connections.
     pub fn register_connection(&self, ip: IpAddr) -> Result<(), RateLimitError> {
         let entry = self
             .ip_connections
             .entry(ip)
             .or_insert_with(|| AtomicU64::new(0));
         let current = entry.value().fetch_add(1, Ordering::Relaxed) + 1;
-        if current > MAX_CONNECTIONS_PER_IP as u64 {
+        if current > max_conn_per_ip() as u64 {
             // Undo the increment
             entry.value().fetch_sub(1, Ordering::Relaxed);
             warn!(
                 "Rate limit: IP {} exceeded max connections ({})",
-                ip, MAX_CONNECTIONS_PER_IP
+                ip, max_conn_per_ip()
             );
             return Err(RateLimitError::TooManyConnections(
                 ip,
-                MAX_CONNECTIONS_PER_IP,
+                max_conn_per_ip(),
             ));
         }
         Ok(())
@@ -296,7 +327,7 @@ impl RateLimiter {
         state.global_count += 1;
 
         // Critical threshold — session should be disconnected immediately
-        if state.global_count > CRITICAL_PACKETS_PER_SECOND {
+        if state.global_count > critical_pps() {
             let banned = state.record_violation();
             if banned {
                 warn!(
@@ -308,17 +339,17 @@ impl RateLimiter {
             }
             return Err(RateLimitError::CriticalRateExceeded(
                 session_id,
-                CRITICAL_PACKETS_PER_SECOND,
+                critical_pps(),
             ));
         }
 
         // Soft threshold — packet is silently dropped, but session stays connected.
         // Does NOT record a violation (could be a brief burst from legitimate play).
         // Violations are only recorded for per-opcode abuse and critical floods.
-        if state.global_count > SOFT_PACKETS_PER_SECOND {
+        if state.global_count > soft_pps() {
             return Err(RateLimitError::GlobalRateExceeded(
                 session_id,
-                SOFT_PACKETS_PER_SECOND,
+                soft_pps(),
             ));
         }
 
