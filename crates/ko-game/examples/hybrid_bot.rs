@@ -55,6 +55,48 @@ struct Entity {
     z: f32,
 }
 
+#[derive(Clone, Debug)]
+struct BuffSlot {
+    id: u32,
+    name: &'static str,
+    party: bool,
+    msp: u16,
+    next_use: Instant,
+    target_idx: usize,
+}
+
+fn buff(id: u32, name: &'static str, party: bool, msp: u16) -> BuffSlot {
+    BuffSlot {
+        id,
+        name,
+        party,
+        msp,
+        next_use: Instant::now(),
+        target_idx: 0,
+    }
+}
+
+/// Class buff kit. `party=true` buffs are cast on self and every party member.
+fn class_buffs(class: u16) -> Vec<BuffSlot> {
+    match class % 100 {
+        12 => vec![
+            buff(112004, "Strength", true, 10),
+            buff(112654, "Undying", true, 240),
+            buff(112651, "Insensibility Protector", true, 100),
+            buff(112636, "Calm Mind", true, 45),
+        ],
+        6 => vec![buff(106710, "Rise", true, 50), buff(106705, "Gain", false, 10)],
+        8 => vec![buff(108010, "Swift", true, 15)],
+        10 => vec![
+            buff(110548, "Immunity Fire", true, 80),
+            buff(110648, "Immunity Cold", true, 80),
+            buff(110748, "Immunity Lightning", true, 80),
+        ],
+        15 => vec![buff(115710, "Devil Transformation", false, 100)],
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct PartyMember {
     name: String,
@@ -194,6 +236,9 @@ struct Bot {
     invited: Vec<(String, Instant)>,
     last_invite: Instant,
     my_nation: u8,
+    buffs: Vec<BuffSlot>,
+    max_mp: i16,
+    last_potion: Instant,
 }
 
 impl Bot {
@@ -212,6 +257,7 @@ impl Bot {
     ) -> Self {
         let now = Instant::now();
         let (skills, heals, standoff) = class_kit(class);
+        let buffs = class_buffs(class);
         Self {
             target,
             mode,
@@ -251,6 +297,9 @@ impl Bot {
             invited: Vec::new(),
             last_invite: Instant::now(),
             my_nation,
+            buffs,
+            max_mp: 0,
+            last_potion: now - Duration::from_secs(5),
         }
     }
 
@@ -310,9 +359,10 @@ impl Bot {
             }
             x if x == Opcode::WizMspChange as u8 => {
                 let mut r = PacketReader::new(&pkt.data);
-                let (Some(_max_mp), Some(mp)) = (r.read_i16(), r.read_i16()) else {
+                let (Some(max_mp), Some(mp)) = (r.read_i16(), r.read_i16()) else {
                     return;
                 };
+                self.max_mp = max_mp;
                 self.mp = mp;
                 self.mp_known = true;
             }
@@ -621,6 +671,82 @@ impl Bot {
                 println!("[{my_label}] respawn requested");
             }
             return Ok(());
+        }
+
+        // ── Buffs (self + party, refreshed when they run out) ───────
+        {
+            let idle_ok = now.duration_since(self.last_move) >= Duration::from_millis(700);
+            let cast_gap_ok = now.duration_since(self.last_cast) >= Duration::from_millis(650);
+            if self.auto_mode && idle_ok && cast_gap_ok {
+                if let Some(i) = self.buffs.iter().position(|b| {
+                    now >= b.next_use && (!self.mp_known || self.mp as i32 >= b.msp as i32)
+                }) {
+                    let (id, name, party) = {
+                        let b = &self.buffs[i];
+                        (b.id, b.name, b.party)
+                    };
+                    let mut targets: Vec<u32> = vec![self.my_sid];
+                    if party {
+                        for m in self.party.keys() {
+                            if *m != self.my_sid {
+                                targets.push(*m);
+                            }
+                        }
+                    }
+                    let idx = self.buffs[i].target_idx % targets.len();
+                    let tsid = targets[idx];
+                    send_magic(wr, aes, sequence, 1, id, self.my_sid, tsid).await?;
+                    send_magic(wr, aes, sequence, 3, id, self.my_sid, tsid).await?;
+                    self.buffs[i].target_idx = idx + 1;
+                    if self.buffs[i].target_idx >= targets.len() {
+                        self.buffs[i].target_idx = 0;
+                        self.buffs[i].next_use = now + Duration::from_secs(240);
+                    } else {
+                        self.buffs[i].next_use = now + Duration::from_millis(900);
+                    }
+                    self.last_cast = now;
+                    println!("[{my_label}] buff {name}({id}) -> {tsid}");
+                    return Ok(());
+                }
+            }
+        }
+
+        // ── Potions: real potion skills, bot-only unlimited stock ───
+        {
+            let idle_ok = now.duration_since(self.last_move) >= Duration::from_millis(700);
+            let cast_gap_ok = now.duration_since(self.last_cast) >= Duration::from_millis(650);
+            if self.auto_mode
+                && idle_ok
+                && cast_gap_ok
+                && self.max_hp > 0
+                && self.hp > 0
+                && now.duration_since(self.last_potion) >= Duration::from_millis(2500)
+            {
+                let hp_pct = self.hp as i32 * 100 / self.max_hp as i32;
+                let mp_pct = if self.max_mp > 0 {
+                    self.mp as i32 * 100 / self.max_mp as i32
+                } else {
+                    100
+                };
+                let pot = if hp_pct < 55 {
+                    Some((500005u32, "HP"))
+                } else if self.mp_known && self.max_mp > 0 && mp_pct < 30 {
+                    Some((500010u32, "MP"))
+                } else {
+                    None
+                };
+                if let Some((id, label)) = pot {
+                    send_magic(wr, aes, sequence, 1, id, self.my_sid, self.my_sid).await?;
+                    send_magic(wr, aes, sequence, 3, id, self.my_sid, self.my_sid).await?;
+                    self.last_potion = now;
+                    self.last_cast = now;
+                    println!(
+                        "[{my_label}] potion {label} hp={}/{} mp={}/{}",
+                        self.hp, self.max_hp, self.mp, self.max_mp
+                    );
+                    return Ok(());
+                }
+            }
         }
 
         if self.try_party_heal(wr, aes, sequence, my_label, now).await? {

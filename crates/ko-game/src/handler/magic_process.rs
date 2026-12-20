@@ -754,7 +754,10 @@ pub async fn handle(session: &mut ClientSession, pkt: Packet) -> anyhow::Result<
             // Arrow items (391010000) are already consumed in MAGIC_FLYING.
             if skill_type != 2 && skill_type != 6 {
                 let use_item_pre = skill.use_item.unwrap_or(0) as u32;
-                if use_item_pre != 0 && use_item_pre != 391010000 {
+                if use_item_pre != 0
+                    && use_item_pre != 391010000
+                    && !crate::systems::bot_maintenance::is_bot_session(&world, sid)
+                {
                     let consume_id = resolve_consume_item(&skill);
                     if consume_id != 0
                         && !NO_CONSUME_ITEMS.contains(&consume_id)
@@ -7032,6 +7035,10 @@ fn consume_item(
     sid: crate::zone::SessionId,
     skill: &ko_db::models::MagicRow,
 ) {
+    // Hybrid bots have an unlimited bot-only potion supply: never rob items.
+    if crate::systems::bot_maintenance::is_bot_session(world, sid) {
+        return;
+    }
     let consume_item_id = resolve_consume_item(skill);
 
     if consume_item_id == 0 {
