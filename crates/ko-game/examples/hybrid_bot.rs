@@ -177,7 +177,7 @@ fn class_kit(class: u16) -> (Vec<SkillSlot>, Vec<SkillSlot>, f32) {
                 skill(112542, "Ruin", 20, 0.0, 100),
             ],
             vec![
-                skill(112545, "Superior Healing", 0, 25.0, 320),
+                skill(112545, "Superior Healing", 35, 25.0, 320),
                 skill(112554, "Complete Healing", 54, 25.0, 960),
             ],
             2.0,
@@ -194,6 +194,17 @@ fn class_kit(class: u16) -> (Vec<SkillSlot>, Vec<SkillSlot>, f32) {
             2.0,
         ),
         _ => (vec![], vec![], 2.0),
+    }
+}
+
+static ROSTER_NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+/// Only bots listed in the roster are hunted in auto mode — real players are ignored.
+fn is_roster_bot(name: &str) -> bool {
+    match ROSTER_NAMES.get() {
+        Some(set) => set.contains(&name.to_lowercase()),
+        None => false,
     }
 }
 
@@ -274,9 +285,9 @@ impl Bot {
         priest_role: u8,
     ) -> Self {
         let now = Instant::now();
-        let (skills, heals, standoff) = class_kit(class);
-        let buffs = class_buffs(class);
-        let debuffs = if matches!(priest_role, 2 | 3) {
+        let (mut skills, mut heals, standoff) = class_kit(class);
+        let mut buffs = class_buffs(class);
+        let mut debuffs = if matches!(priest_role, 2 | 3) {
             vec![
                 skill(112703, "Malice", 74, 25.0, 40),
                 skill(112757, "Torment", 94, 25.0, 150),
@@ -286,7 +297,7 @@ impl Bot {
         } else {
             Vec::new()
         };
-        let res_skill = if class % 100 == 12 {
+        let mut res_skill = if class % 100 == 12 {
             Some(SkillSlot {
                 id: 112754,
                 name: "Resurrection Of Favors",
@@ -298,7 +309,25 @@ impl Bot {
         } else {
             None
         };
-        let heal_threshold = if priest_role == 1 { 45 } else { 75 };
+        let heal_threshold = if priest_role == 1 { 40 } else { 70 };
+        // El Morad characters use the 2xxxxx skill ids (Karus 112545 -> 212545).
+        if class >= 200 {
+            for slot in skills.iter_mut() {
+                slot.id += 100_000;
+            }
+            for slot in heals.iter_mut() {
+                slot.id += 100_000;
+            }
+            for slot in debuffs.iter_mut() {
+                slot.id += 100_000;
+            }
+            for slot in buffs.iter_mut() {
+                slot.id += 100_000;
+            }
+            if let Some(r) = res_skill.as_mut() {
+                r.id += 100_000;
+            }
+        }
         Self {
             target,
             mode,
@@ -877,10 +906,9 @@ impl Bot {
             }
             _ => {
                 if self.auto_mode {
-                    if let Some(t) = self.pick_enemy(now) {
-                        (Mode::Attack, Some(t))
-                    } else {
-                        (self.mode, self.find_target())
+                    match self.pick_enemy(now) {
+                        Some(t) => (Mode::Attack, Some(t)),
+                        None => (Mode::Follow, self.advance_goal()),
                     }
                 } else {
                     (self.mode, self.find_target())
@@ -1094,13 +1122,32 @@ impl Bot {
         Ok(true)
     }
 
+    /// War front for Ardream: midpoint between the two nation bases, jittered per bot
+    /// so the 300 bots spread along a line instead of stacking on one tile.
+    fn advance_goal(&self) -> Option<(u32, f32, f32)> {
+        if self.zone != 72 {
+            return None;
+        }
+        let (kx, kz) = (851.0_f32, 136.0_f32);
+        let (ex, ez) = (190.0_f32, 897.0_f32);
+        let mx = (kx + ex) / 2.0;
+        let mz = (kz + ez) / 2.0;
+        let h = self
+            .my_name
+            .bytes()
+            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let ox = (h % 281) as f32 - 140.0;
+        let oz = ((h / 281) % 281) as f32 - 140.0;
+        Some((0, mx + ox, mz + oz))
+    }
+
     /// Priority target: enemy priest > mage > rogue > warrior (closest within tier).
     /// Holds the current target for 12 s so a party converges on one target.
     fn pick_enemy(&mut self, now: Instant) -> Option<(u32, f32, f32)> {
         if let Some((sid, at)) = self.hold {
             if at.elapsed() < Duration::from_secs(12) {
                 if let Some(e) = self.entities.get(&sid) {
-                    if e.nation != self.my_nation {
+                    if e.nation != self.my_nation && is_roster_bot(&e.name) {
                         let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
                         if d <= 70.0 {
                             return Some((sid, e.x, e.z));
@@ -1111,7 +1158,7 @@ impl Bot {
         }
         let mut best: Option<(u32, f32, f32, f32)> = None;
         for (sid, e) in &self.entities {
-            if e.nation == self.my_nation || e.name.is_empty() {
+            if e.nation == self.my_nation || e.name.is_empty() || !is_roster_bot(&e.name) {
                 continue;
             }
             let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
@@ -1214,6 +1261,7 @@ async fn main() -> Result<()> {
         Ok(path) => load_roster(&path),
         Err(_) => HashMap::new(),
     };
+    let _ = ROSTER_NAMES.set(roster.keys().map(|n| n.to_lowercase()).collect());
 
     println!(
         "hybrid_bot: {} bot(s) -> {} mode={:?} target={}",
