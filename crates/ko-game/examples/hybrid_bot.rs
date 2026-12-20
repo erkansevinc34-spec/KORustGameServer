@@ -234,7 +234,9 @@ impl MapGrid {
             return false;
         }
         let v = self.tiles[(gx * self.size + gz) as usize];
-        v == 0 || v == 31 || v == 32
+        // Verified against Ardream monster spawn points: 1 = open ground, 31/32 = bases,
+        // 0 = mountain/ridge wall (blocked).
+        v != 0
     }
 
     fn passable(&self, x: f32, z: f32) -> bool {

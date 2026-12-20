@@ -780,6 +780,13 @@ fn npc_attacking(
     ai: &NpcAiState,
     tmpl: &NpcTemplate,
 ) -> Option<u64> {
+    if passive_npc_zone(ai.zone_id) {
+        world.update_npc_ai(npc_id, |s| {
+            s.state = NpcState::Standing;
+            s.target_id = None;
+        });
+        return Some(tmpl.stand_time as u64);
+    }
     // NPC-vs-NPC target path
     if let Some(npc_target) = ai.npc_target_id {
         return npc_attacking_npc(world, npc_id, ai, tmpl, npc_target);
@@ -2730,12 +2737,29 @@ fn transition_to_dead(world: &WorldState, npc_id: NpcId) {
     });
 }
 
+/// Zones listed in `PASSIVE_NPC_ZONES` (comma separated) never attack players
+/// (monsters & guards just stand there — used for bot war zones like Ardream).
+fn passive_npc_zone(zone_id: u16) -> bool {
+    static ZONES: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let zones = ZONES.get_or_init(|| {
+        std::env::var("PASSIVE_NPC_ZONES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .collect()
+    });
+    zones.contains(&zone_id)
+}
+
 /// Find the closest enemy player in the NPC's search range.
 /// + `Npc.cpp:5698-5830` — `CNpc::FindEnemyExpand()`
 /// For ATROCITY (aggressive) NPCs: targets any valid player in range.
 /// For TENDER (passive) NPCs: only targets players who have damaged this NPC
 /// (or friends' current target, per `m_bHasFriends && m_Target.id == target_uid`).
 fn find_enemy(world: &WorldState, ai: &NpcAiState, npc_id: NpcId) -> Option<SessionId> {
+    if passive_npc_zone(ai.zone_id) {
+        return None;
+    }
     let npc = world.get_npc_instance(npc_id)?;
     let tmpl = world.get_npc_template(npc.proto_id, npc.is_monster)?;
     let npc_event_room = npc.event_room;
