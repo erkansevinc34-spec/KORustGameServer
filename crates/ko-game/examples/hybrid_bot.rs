@@ -51,6 +51,7 @@ enum Mode {
 struct Entity {
     name: String,
     nation: u8,
+    class: u16,
     x: f32,
     z: f32,
 }
@@ -239,6 +240,22 @@ struct Bot {
     buffs: Vec<BuffSlot>,
     max_mp: i16,
     last_potion: Instant,
+    priest_role: u8,
+    hold: Option<(u32, Instant)>,
+    debuffs: Vec<SkillSlot>,
+    res_skill: Option<SkillSlot>,
+    heal_threshold: i32,
+}
+
+/// Focus-fire priority: enemy priest > mage > rogue > warrior > rest.
+fn class_prio(class: u16) -> f32 {
+    match class % 100 {
+        12 => 0.0,
+        10 => 1.0,
+        8 => 2.0,
+        6 => 3.0,
+        _ => 4.0,
+    }
 }
 
 impl Bot {
@@ -254,10 +271,34 @@ impl Bot {
         mates: Vec<String>,
         leader_name: String,
         my_nation: u8,
+        priest_role: u8,
     ) -> Self {
         let now = Instant::now();
         let (skills, heals, standoff) = class_kit(class);
         let buffs = class_buffs(class);
+        let debuffs = if matches!(priest_role, 2 | 3) {
+            vec![
+                skill(112703, "Malice", 74, 25.0, 40),
+                skill(112757, "Torment", 94, 25.0, 150),
+                skill(112745, "Parasite", 74, 25.0, 100),
+                skill(112771, "Superior Parasite", 600, 25.0, 350),
+            ]
+        } else {
+            Vec::new()
+        };
+        let res_skill = if class % 100 == 12 {
+            Some(SkillSlot {
+                id: 112754,
+                name: "Resurrection Of Favors",
+                recast: Duration::from_millis(250 * 90),
+                range: 5.0,
+                mp: 800,
+                next_use: now - Duration::from_secs(5),
+            })
+        } else {
+            None
+        };
+        let heal_threshold = if priest_role == 1 { 45 } else { 75 };
         Self {
             target,
             mode,
@@ -300,6 +341,11 @@ impl Bot {
             buffs,
             max_mp: 0,
             last_potion: now - Duration::from_secs(5),
+            priest_role,
+            hold: None,
+            debuffs,
+            res_skill,
+            heal_threshold,
         }
     }
 
@@ -516,6 +562,7 @@ impl Bot {
                         self.dead = true;
                         self.died_at = Some(Instant::now());
                         self.aggro = None;
+                        self.hold = None;
                         println!("[{my_label}] died (hp=0)");
                     }
                 } else if self.dead {
@@ -661,9 +708,13 @@ impl Bot {
             }
         }
 
-        // Dead → respawn via WIZ_REGENE type 1 (restores HP to full).
+        // Dead → wait up to 7 s for a priest resurrection, then self-respawn (WIZ_REGENE type 1).
         if self.dead {
-            if now.duration_since(self.last_respawn) > Duration::from_secs(2) {
+            let waited = self
+                .died_at
+                .map(|t| now.duration_since(t).as_secs())
+                .unwrap_or(99);
+            if waited > 7 && now.duration_since(self.last_respawn) > Duration::from_secs(2) {
                 let mut p = Packet::new(Opcode::WizRegene as u8);
                 p.write_u8(1);
                 send_game(wr, aes, sequence, &p).await?;
@@ -673,11 +724,39 @@ impl Bot {
             return Ok(());
         }
 
+        // ── Resurrect dead party member (priest) ────────────────────
+        {
+            let res_ready = self
+                .res_skill
+                .as_ref()
+                .map(|r| now >= r.next_use)
+                .unwrap_or(false);
+            if self.auto_mode && res_ready && now.duration_since(self.last_cast) >= Duration::from_millis(700)
+            {
+                let dead_mate = self
+                    .party
+                    .iter()
+                    .find(|(sid, m)| m.hp <= 0 && self.entities.contains_key(sid))
+                    .map(|(sid, m)| (*sid, m.name.clone()));
+                if let Some((sid, name)) = dead_mate {
+                    if let Some(res) = self.res_skill.as_mut() {
+                        let (id, rname, recast) = (res.id, res.name, res.recast);
+                        send_magic(wr, aes, sequence, 1, id, self.my_sid, sid).await?;
+                        send_magic(wr, aes, sequence, 3, id, self.my_sid, sid).await?;
+                        res.next_use = now + recast;
+                        self.last_cast = now;
+                        println!("[{my_label}] resurrect {rname}({id}) -> {name}({sid})");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // ── Buffs (self + party, refreshed when they run out) ───────
         {
             let idle_ok = now.duration_since(self.last_move) >= Duration::from_millis(700);
             let cast_gap_ok = now.duration_since(self.last_cast) >= Duration::from_millis(650);
-            if self.auto_mode && idle_ok && cast_gap_ok {
+            if self.auto_mode && idle_ok && cast_gap_ok && self.priest_role != 2 {
                 if let Some(i) = self.buffs.iter().position(|b| {
                     now >= b.next_use && (!self.mp_known || self.mp as i32 >= b.msp as i32)
                 }) {
@@ -798,7 +877,7 @@ impl Bot {
             }
             _ => {
                 if self.auto_mode {
-                    if let Some(t) = self.find_enemy() {
+                    if let Some(t) = self.pick_enemy(now) {
                         (Mode::Attack, Some(t))
                     } else {
                         (self.mode, self.find_target())
@@ -887,6 +966,29 @@ impl Bot {
             }
         }
 
+        // ── Enemy debuffs (priest healer): AC/HP shred on the focus target ──
+        if mode == Mode::Attack
+            && idle_ok
+            && cast_gap_ok
+            && !self.debuffs.is_empty()
+            && dist <= 24.0
+        {
+            if let Some(i) = self.debuffs.iter().position(|s| {
+                now >= s.next_use && (!self.mp_known || self.mp as i32 >= s.mp as i32)
+            }) {
+                let (id, name, recast) = {
+                    let s = &self.debuffs[i];
+                    (s.id, s.name, s.recast)
+                };
+                send_magic(wr, aes, sequence, 1, id, self.my_sid, tsid).await?;
+                send_magic(wr, aes, sequence, 3, id, self.my_sid, tsid).await?;
+                self.debuffs[i].next_use = now + recast;
+                self.last_cast = now;
+                println!("[{my_label}] debuff {name}({id}) -> {tsid} dist={dist:.1}");
+                return Ok(());
+            }
+        }
+
         // ── Class skill rotation ────────────────────────────────────
         if mode == Mode::Attack && idle_ok && cast_gap_ok {
             if let Some(i) = self.skills.iter().position(|s| {
@@ -953,7 +1055,7 @@ impl Bot {
                 continue;
             }
             let pct = m.hp as i32 * 100 / m.max_hp as i32;
-            if pct >= 75 {
+            if pct >= self.heal_threshold {
                 continue;
             }
             let Some(e) = self.entities.get(sid) else { continue };
@@ -992,8 +1094,21 @@ impl Bot {
         Ok(true)
     }
 
-    /// Nearest enemy player (different nation) within 60 m.
-    fn find_enemy(&self) -> Option<(u32, f32, f32)> {
+    /// Priority target: enemy priest > mage > rogue > warrior (closest within tier).
+    /// Holds the current target for 12 s so a party converges on one target.
+    fn pick_enemy(&mut self, now: Instant) -> Option<(u32, f32, f32)> {
+        if let Some((sid, at)) = self.hold {
+            if at.elapsed() < Duration::from_secs(12) {
+                if let Some(e) = self.entities.get(&sid) {
+                    if e.nation != self.my_nation {
+                        let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
+                        if d <= 70.0 {
+                            return Some((sid, e.x, e.z));
+                        }
+                    }
+                }
+            }
+        }
         let mut best: Option<(u32, f32, f32, f32)> = None;
         for (sid, e) in &self.entities {
             if e.nation == self.my_nation || e.name.is_empty() {
@@ -1003,11 +1118,16 @@ impl Bot {
             if d > 60.0 {
                 continue;
             }
-            if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
-                best = Some((*sid, e.x, e.z, d));
+            let score = d + class_prio(e.class) * 18.0;
+            if best.map(|(_, _, _, b)| score < b).unwrap_or(true) {
+                best = Some((*sid, e.x, e.z, score));
             }
         }
-        best.map(|(s, x, z, _)| (s, x, z))
+        let out = best.map(|(s, x, z, _)| (s, x, z));
+        if let Some((s, _, _)) = out {
+            self.hold = Some((s, now));
+        }
+        out
     }
 
     fn find_target(&self) -> Option<(u32, f32, f32)> {
@@ -1058,13 +1178,14 @@ fn read_user_info(r: &mut PacketReader) -> Option<Entity> {
     let _symbol = r.read_u8()?;
     let _level = r.read_u8()?;
     let _race = r.read_u8()?;
-    let _class = r.read_u16()?;
+    let class = r.read_u16()?;
     let x = r.read_u16()? as f32 / 10.0;
     let z = r.read_u16()? as f32 / 10.0;
     let _y = r.read_u16()?;
     Some(Entity {
         name,
         nation,
+        class,
         x,
         z,
     })
@@ -1114,9 +1235,10 @@ async fn main() -> Result<()> {
         let target = target.clone();
         let mates = party_mates(&roster, &spec.character);
         let leader = party_leader(&roster, &spec.character);
+        let prole = priest_role(&roster, &spec.character);
         handles.push(tokio::spawn(async move {
             loop {
-                if let Err(e) = run_bot(&addr, &spec, &target, mode, auto_mode, mates.clone(), leader.clone()).await {
+                if let Err(e) = run_bot(&addr, &spec, &target, mode, auto_mode, mates.clone(), leader.clone(), prole).await {
                     eprintln!("[hybrid:{}] session ended: {e:#}", spec.character);
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1188,6 +1310,30 @@ fn party_mates(roster: &HashMap<String, RosterEntry>, name: &str) -> Vec<String>
         .collect()
 }
 
+/// 1 = buffer priest (buffs + res), 2 = healer/debuffer, 3 = lone priest, 0 = other.
+fn priest_role(roster: &HashMap<String, RosterEntry>, name: &str) -> u8 {
+    let Some(me) = roster.get(name) else { return 0 };
+    if me.role != "P" {
+        return 0;
+    }
+    if me.party.is_empty() || me.party == "-" {
+        return 3;
+    }
+    let mut priests: Vec<&String> = roster
+        .iter()
+        .filter(|(_, e)| e.party == me.party && e.role == "P")
+        .map(|(n, _)| n)
+        .collect();
+    priests.sort();
+    if priests.len() <= 1 {
+        return 3;
+    }
+    match priests.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+        Some(0) => 1,
+        _ => 2,
+    }
+}
+
 fn party_leader(roster: &HashMap<String, RosterEntry>, name: &str) -> String {
     match roster.get(name) {
         Some(e) if e.leader => name.to_string(),
@@ -1203,6 +1349,7 @@ async fn run_bot(
     auto_mode: bool,
     mates: Vec<String>,
     leader_name: String,
+    priest_role: u8,
 ) -> Result<()> {
     let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
@@ -1326,6 +1473,7 @@ async fn run_bot(
         mates,
         leader_name,
         my_nation,
+        priest_role,
     );
     bot.my_name = spec.character.clone();
     let mut saw_end = false;

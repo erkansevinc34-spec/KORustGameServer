@@ -6108,7 +6108,9 @@ async fn execute_type5(
             }
 
             // Target must have sNeedStone of iUseItem; caster gets (sNeedStone / 2) + 1 back.
-            if sub_type == TYPE5_RESURRECTION {
+            if sub_type == TYPE5_RESURRECTION
+                && !crate::systems::bot_maintenance::is_bot_session(world, caster_sid)
+            {
                 let use_item_id = skill.use_item.unwrap_or(0);
                 let need_stone = type5_data.need_stone.unwrap_or(0).max(0) as u16;
                 if use_item_id > 0 && need_stone > 0 {
