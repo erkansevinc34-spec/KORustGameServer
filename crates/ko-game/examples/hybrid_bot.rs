@@ -1355,34 +1355,94 @@ impl Bot {
         true
     }
 
-    /// War front for Ardream: midpoint between the two nation bases, jittered per bot
-    /// so the 300 bots spread along a line instead of stacking on one tile.
+    /// Ardream roam (like real KO PvP videos): each 8-man party moves from one
+    /// hunting spot to the next and stays as a tight formation — instead of all
+    /// 300 bots converging on the map centre.
     fn advance_goal(&self) -> Option<(u32, f32, f32)> {
         if self.zone != 72 {
             return None;
         }
-        let (kx, kz) = (851.0_f32, 136.0_f32);
-        let (ex, ez) = (190.0_f32, 897.0_f32);
-        let mx = (kx + ex) / 2.0;
-        let mz = (kz + ez) / 2.0;
+        // Verified passable spots on freezone_a (rolling hills, passes, crossroad).
+        const POIS: [(f32, f32); 12] = [
+            (522.0, 518.0),
+            (522.0, 252.0),
+            (522.0, 802.0),
+            (802.0, 522.0),
+            (232.0, 522.0),
+            (332.0, 332.0),
+            (702.0, 702.0),
+            (702.0, 302.0),
+            (352.0, 702.0),
+            (652.0, 452.0),
+            (432.0, 602.0),
+            (602.0, 352.0),
+        ];
+        let key = if self.leader_name.is_empty() {
+            &self.my_name
+        } else {
+            &self.leader_name
+        };
+        let pseed = key
+            .bytes()
+            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        // Party holds a spot ~180 s, then rotates to the next one (same for all members).
+        let idx = ((t / 180).wrapping_add(pseed)) as usize % POIS.len();
+        let (px, pz) = POIS[idx];
+        let is_leader =
+            self.leader_name.is_empty() || self.my_name.eq_ignore_ascii_case(&self.leader_name);
+        if is_leader {
+            return Some((0, px, pz));
+        }
+        // Members sit in a tight ring around the party leader (priest/mages behind).
         let h = self
             .my_name
             .bytes()
             .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        let ox = (h % 281) as f32 - 140.0;
-        let oz = ((h / 281) % 281) as f32 - 140.0;
-        Some((0, mx + ox, mz + oz))
+        let ang = (h % 360) as f32 * std::f32::consts::PI / 180.0;
+        let rad = 2.5 + ((h / 360) % 5) as f32;
+        // Live leader position wins over the scheduled route point.
+        let (bx, bz) = self
+            .entities
+            .values()
+            .find(|e| e.name.eq_ignore_ascii_case(&self.leader_name))
+            .map(|e| (e.x, e.z))
+            .unwrap_or((px, pz));
+        Some((0, bx + ang.cos() * rad, bz + ang.sin() * rad))
     }
 
     /// Priority target: enemy priest > mage > rogue > warrior (closest within tier).
     /// Holds the current target for 12 s so a party converges on one target.
+    /// Leader position when visible (party fights/roams as one unit around it).
+    fn party_anchor(&self) -> Option<(f32, f32)> {
+        if self.leader_name.is_empty() {
+            return None;
+        }
+        self.entities
+            .values()
+            .find(|e| e.name.eq_ignore_ascii_case(&self.leader_name))
+            .map(|e| (e.x, e.z))
+    }
+
     fn pick_enemy(&mut self, now: Instant) -> Option<(u32, f32, f32)> {
+        let is_leader = self.leader_name.is_empty()
+            || self.my_name.eq_ignore_ascii_case(&self.leader_name);
+        // Party members only open fire when the enemy is close to the party leader,
+        // so the group keeps roaming together instead of splitting into solo chases.
+        let (ax, az, ar) = match self.party_anchor() {
+            Some((lx, lz)) if !is_leader => (lx, lz, 30.0),
+            _ => (self.my_x, self.my_z, 40.0),
+        };
         if let Some((sid, at)) = self.hold {
             if at.elapsed() < Duration::from_secs(12) {
                 if let Some(e) = self.entities.get(&sid) {
                     if e.nation != self.my_nation && is_roster_bot(&e.name) {
+                        let da = ((e.x - ax).powi(2) + (e.z - az).powi(2)).sqrt();
                         let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
-                        if d <= 70.0 {
+                        if da <= 70.0 && d <= 90.0 {
                             return Some((sid, e.x, e.z));
                         }
                     }
@@ -1394,11 +1454,12 @@ impl Bot {
             if e.nation == self.my_nation || e.name.is_empty() || !is_roster_bot(&e.name) {
                 continue;
             }
+            let da = ((e.x - ax).powi(2) + (e.z - az).powi(2)).sqrt();
             let d = ((e.x - self.my_x).powi(2) + (e.z - self.my_z).powi(2)).sqrt();
-            if d > 60.0 {
+            if da > ar && d > 18.0 {
                 continue;
             }
-            let score = d + class_prio(e.class) * 18.0;
+            let score = da + class_prio(e.class) * 18.0;
             if best.map(|(_, _, _, b)| score < b).unwrap_or(true) {
                 best = Some((*sid, e.x, e.z, score));
             }
@@ -1616,10 +1677,20 @@ fn priest_role(roster: &HashMap<String, RosterEntry>, name: &str) -> u8 {
 }
 
 fn party_leader(roster: &HashMap<String, RosterEntry>, name: &str) -> String {
-    match roster.get(name) {
-        Some(e) if e.leader => name.to_string(),
-        _ => String::new(),
+    let Some(me) = roster.get(name) else {
+        return String::new();
+    };
+    if me.leader {
+        return name.to_string();
     }
+    if me.party.is_empty() || me.party == "-" {
+        return String::new();
+    }
+    roster
+        .iter()
+        .find(|(_, e)| e.party == me.party && e.leader)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_default()
 }
 
 async fn run_bot(
