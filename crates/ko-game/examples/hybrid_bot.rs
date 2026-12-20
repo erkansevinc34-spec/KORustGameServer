@@ -18,6 +18,7 @@ use e2e_client::{
     decode_plain_frame, decode_server_frame, encode_aes_game_frame, encode_plain_frame, read_frame,
     unpack_compressed, ClientPacket,
 };
+use ko_protocol::smd::SmdFile;
 use ko_protocol::{AesCryption, Opcode, Packet, PacketReader};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -208,6 +209,151 @@ fn is_roster_bot(name: &str) -> bool {
     }
 }
 
+
+/// Ardream walkability grid from the SMD event tiles: 0 = floor, 31/32 = bases, 1 = wall/mountain.
+struct MapGrid {
+    size: i32,
+    unit: f32,
+    tiles: Vec<i16>,
+}
+
+impl MapGrid {
+    fn load(path: &str) -> Option<Self> {
+        let data = std::fs::read(path).ok()?;
+        let mut cur = std::io::Cursor::new(data);
+        let smd = SmdFile::parse(&mut cur).ok()?;
+        Some(Self {
+            size: smd.map_size,
+            unit: smd.unit_dist,
+            tiles: smd.event_grid,
+        })
+    }
+
+    fn passable_tile(&self, gx: i32, gz: i32) -> bool {
+        if gx < 0 || gz < 0 || gx >= self.size || gz >= self.size {
+            return false;
+        }
+        let v = self.tiles[(gx * self.size + gz) as usize];
+        v == 0 || v == 31 || v == 32
+    }
+
+    fn passable(&self, x: f32, z: f32) -> bool {
+        self.passable_tile((x / self.unit) as i32, (z / self.unit) as i32)
+    }
+
+    /// A* over 8 neighbours. Returns world-space waypoints (start excluded).
+    fn astar(&self, sx: f32, sz: f32, tx: f32, tz: f32) -> Vec<(f32, f32)> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let n = self.size;
+        let clamp = |v: i32| v.clamp(0, n - 1);
+        let start = (clamp((sx / self.unit) as i32), clamp((sz / self.unit) as i32));
+        let mut goal = (clamp((tx / self.unit) as i32), clamp((tz / self.unit) as i32));
+        if !self.passable_tile(goal.0, goal.1) {
+            let mut found = None;
+            'outer: for r in 1..40i32 {
+                for dz in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs() != r && dz.abs() != r {
+                            continue;
+                        }
+                        let (nx, nz) = (goal.0 + dx, goal.1 + dz);
+                        if self.passable_tile(nx, nz) {
+                            found = Some((nx, nz));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            match found {
+                Some(t) => goal = t,
+                None => return Vec::new(),
+            }
+        }
+        if start == goal {
+            return vec![(tx, tz)];
+        }
+        let h = |x: i32, z: i32| ((x - goal.0).abs() + (z - goal.1).abs()) as f32;
+        let mut open: BinaryHeap<Reverse<(u32, i32, i32)>> = BinaryHeap::new();
+        let mut gscore: HashMap<(i32, i32), f32> = HashMap::new();
+        let mut came: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+        gscore.insert(start, 0.0);
+        open.push(Reverse((h(start.0, start.1) as u32, start.0, start.1)));
+        let mut found = false;
+        let mut expanded = 0usize;
+        while let Some(Reverse((_, cx, cz))) = open.pop() {
+            if (cx, cz) == goal {
+                found = true;
+                break;
+            }
+            expanded += 1;
+            if expanded > 50_000 {
+                break;
+            }
+            let cg = *gscore.get(&(cx, cz)).unwrap_or(&1e9);
+            for (dx, dz) in [
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, 1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+            ] {
+                let (nx, nz) = (cx + dx, cz + dz);
+                if !self.passable_tile(nx, nz) {
+                    continue;
+                }
+                if dx != 0
+                    && dz != 0
+                    && (!self.passable_tile(cx + dx, cz) || !self.passable_tile(cx, cz + dz))
+                {
+                    continue;
+                }
+                let step = if dx != 0 && dz != 0 { 1.4142 } else { 1.0 };
+                let ng = cg + step;
+                if ng < *gscore.get(&(nx, nz)).unwrap_or(&1e9) {
+                    gscore.insert((nx, nz), ng);
+                    came.insert((nx, nz), (cx, cz));
+                    open.push(Reverse(((ng + h(nx, nz)) as u32, nx, nz)));
+                }
+            }
+        }
+        if !found {
+            return Vec::new();
+        }
+        let mut path = Vec::new();
+        let mut cur = goal;
+        while cur != start {
+            path.push((
+                cur.0 as f32 * self.unit + self.unit * 0.5,
+                cur.1 as f32 * self.unit + self.unit * 0.5,
+            ));
+            match came.get(&cur) {
+                Some(&prev) => cur = prev,
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    }
+}
+
+fn ardream_grid() -> Option<&'static MapGrid> {
+    static G: std::sync::OnceLock<Option<MapGrid>> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        let path = std::env::var("HYBRID_ARDREAM_SMD")
+            .unwrap_or_else(|_| "/etc/dokploy/freezone_a.smd".to_string());
+        let g = MapGrid::load(&path);
+        if g.is_none() {
+            eprintln!("[hybrid] Ardream walkability grid load failed: {path}");
+        }
+        g
+    })
+    .as_ref()
+}
+
 struct Bot {
     target: String,
     mode: Mode,
@@ -256,6 +402,15 @@ struct Bot {
     debuffs: Vec<SkillSlot>,
     res_skill: Option<SkillSlot>,
     heal_threshold: i32,
+    path: Vec<(f32, f32)>,
+    path_goal: (f32, f32),
+    path_at: Instant,
+}
+
+/// Verbose per-step movement logging (off by default: huge journal volume).
+fn log_moves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HYBRID_LOG_MOVE").is_ok())
 }
 
 /// Focus-fire priority: enemy priest > mage > rogue > warrior > rest.
@@ -375,6 +530,9 @@ impl Bot {
             debuffs,
             res_skill,
             heal_threshold,
+            path: Vec::new(),
+            path_goal: (0.0, 0.0),
+            path_at: now - Duration::from_secs(10),
         }
     }
 
@@ -944,9 +1102,54 @@ impl Bot {
             if dist < 0.05 {
                 return Ok(());
             }
-            let step = (dist - want_dist).min(3.0).max(0.3);
-            let nx = self.my_x + dx / dist * step;
-            let nz = self.my_z + dz / dist * step;
+            let (nx, nz);
+            if self.line_clear(self.my_x, self.my_z, tx, tz) && (mode == Mode::Attack || dist < 8.0)
+            {
+                let step = (dist - want_dist).min(3.0).max(0.3);
+                nx = self.my_x + dx / dist * step;
+                nz = self.my_z + dz / dist * step;
+                self.path.clear();
+            } else {
+                // Obstacles in the way: follow an A* path over the tile grid.
+                let goal_changed = (self.path_goal.0 - tx).abs() > 1.5
+                    || (self.path_goal.1 - tz).abs() > 1.5;
+                if self.path.is_empty()
+                    || goal_changed
+                    || now.duration_since(self.path_at) > Duration::from_secs(3)
+                {
+                    self.path = match (self.zone, ardream_grid()) {
+                        (72, Some(g)) => g.astar(self.my_x, self.my_z, tx, tz),
+                        _ => Vec::new(),
+                    };
+                    self.path_goal = (tx, tz);
+                    self.path_at = now;
+                }
+                while let Some(&(px, pz)) = self.path.first() {
+                    if ((px - self.my_x).powi(2) + (pz - self.my_z).powi(2)).sqrt() < 1.4 {
+                        self.path.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                match self.path.first().copied() {
+                    Some((px, pz)) => {
+                        let ddx = px - self.my_x;
+                        let ddz = pz - self.my_z;
+                        let dd = (ddx * ddx + ddz * ddz).sqrt().max(0.01);
+                        let step = dd.min(2.4).max(0.3);
+                        nx = self.my_x + ddx / dd * step;
+                        nz = self.my_z + ddz / dd * step;
+                    }
+                    None => {
+                        // No route (or waiting at the advance goal): stay put instead of
+                        // walking through walls.
+                        return Ok(());
+                    }
+                }
+                if !self.passable_here(nx, nz) {
+                    return Ok(());
+                }
+            }
             let mut p = Packet::new(Opcode::WizMove as u8);
             p.write_u16((nx * 10.0) as u16);
             p.write_u16((nz * 10.0) as u16);
@@ -960,10 +1163,12 @@ impl Bot {
             self.my_x = nx;
             self.my_z = nz;
             self.last_move = now;
-            println!(
-                "[{my_label}] move -> ({nx:.1},{nz:.1}) target={tsid} dist={dist:.1} mode={:?}",
-                mode
-            );
+            if log_moves() {
+                println!(
+                    "[{my_label}] move -> ({nx:.1},{nz:.1}) target={tsid} dist={dist:.1} mode={:?}",
+                    mode
+                );
+            }
             return Ok(());
         }
 
@@ -1120,6 +1325,32 @@ impl Bot {
         self.last_cast = now;
         println!("[{my_label}] party heal {name} -> {sid} pct={pct}");
         Ok(true)
+    }
+
+    fn passable_here(&self, x: f32, z: f32) -> bool {
+        if self.zone != 72 {
+            return true;
+        }
+        match ardream_grid() {
+            Some(g) => g.passable(x, z),
+            None => true,
+        }
+    }
+
+    fn line_clear(&self, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
+        if self.zone != 72 {
+            return true;
+        }
+        let Some(g) = ardream_grid() else { return true };
+        let d = ((bx - ax).powi(2) + (bz - az).powi(2)).sqrt();
+        let steps = (d / 1.5).ceil().max(1.0) as usize;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            if !g.passable(ax + (bx - ax) * t, az + (bz - az) * t) {
+                return false;
+            }
+        }
+        true
     }
 
     /// War front for Ardream: midpoint between the two nation bases, jittered per bot
